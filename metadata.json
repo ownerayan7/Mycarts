@@ -1,0 +1,6 @@
+{
+  "name": "Velo — Hyperlocal Market & Delivery Hub",
+  "description": "PIN-code smart local marketplace with instant highlight offers, single-page shop discovery, UPI/COD checkout, Shop Owner storefront controls, and App Owner administration.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
