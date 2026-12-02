@@ -11,17 +11,19 @@ import {
   RefreshCw,
   XCircle,
 } from 'lucide-react';
-import type { Language, UserProfile, AppIssueTicket } from '../types';
+import type { Language, UserProfile, AppIssueTicket, Shop } from '../types';
 import { tr } from '../i18n';
 import { fetchAppIssues } from '../services/firestoreDb';
 import { IssueReportModal } from './IssueReportModal';
+import { IssuePolicyCard } from './IssuePolicyCard';
 
 interface MyIssuesViewProps {
   currentUser: UserProfile;
   language: Language;
+  shops?: Shop[];
 }
 
-export const MyIssuesView: React.FC<MyIssuesViewProps> = ({ currentUser, language }) => {
+export const MyIssuesView: React.FC<MyIssuesViewProps> = ({ currentUser, language, shops = [] }) => {
   const [issues, setIssues] = useState<AppIssueTicket[]>([]);
   const [loading, setLoading] = useState(true);
   const [showReportModal, setShowReportModal] = useState(false);
@@ -94,9 +96,9 @@ export const MyIssuesView: React.FC<MyIssuesViewProps> = ({ currentUser, languag
             <p className="text-xs text-slate-600 dark:text-slate-400">
               {tr(
                 language,
-                'অ্যাপ ওনারের কাছে পাঠানো অভিযোগ ও সমাধানের বর্তমান অবস্থা',
-                'Track issues submitted directly to the App Owner with live resolutions',
-                'ऐप ओनर को भेजी गई शिकायतों की स्थिति व समाधान'
+                'অ্যাপ ওনার ও দোকানদারের কাছে পাঠানো অভিযোগ ও সমাধানের অবস্থা',
+                'Track issues sent to the App Owner and Shop Owners',
+                'ऐप ओनर व दुकानदार को भेजी गई शिकायतों की स्थिति'
               )}
             </p>
           </div>
@@ -108,7 +110,7 @@ export const MyIssuesView: React.FC<MyIssuesViewProps> = ({ currentUser, languag
             onClick={loadIssues}
             disabled={loading}
             className="p-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 cursor-pointer text-xs"
-            title="Refresh"
+            title={tr(language, 'রিফ্রেশ করুন', 'Refresh', 'रीफ़्रेश करें')}
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
@@ -122,6 +124,19 @@ export const MyIssuesView: React.FC<MyIssuesViewProps> = ({ currentUser, languag
           </button>
         </div>
       </div>
+
+      {/* Issue & Verification Policy Card */}
+      <IssuePolicyCard
+        language={language}
+        viewerRole={
+          currentUser.role === 'app_owner'
+            ? 'app_owner'
+            : currentUser.role === 'shop_owner'
+            ? 'shop_owner'
+            : 'customer'
+        }
+        defaultOpen={true}
+      />
 
       {/* Ticket List */}
       {loading ? (
@@ -138,9 +153,9 @@ export const MyIssuesView: React.FC<MyIssuesViewProps> = ({ currentUser, languag
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm mx-auto">
             {tr(
               language,
-              'পেমেন্ট, কিউআর কোড, স্ট্রিম পাস বা অন্য যেকোনো বিষয়ে সমস্যা হলে নিচের বাটনে ক্লিক করে সরাসরি অ্যাপ ওনারকে জানান।',
-              'If you face any payment, QR scanner, stream pass, or app issues, click below to report directly to the App Owner.',
-              'पेमेंट, QR कोड, स्ट्रीम पास या अन्य किसी भी समस्या पर सीधे ऐप ओनर को सूचित करें।'
+              'পেমেন্ট, কিউআর কোড, স্ট্রিম পাস বা দোকান সংক্রান্ত যেকোনো সমস্যা সরাসরি অ্যাপ ওনার বা দোকানদারকে জানান।',
+              'If you face any payment, QR, stream pass, or shop order issue, report it below.',
+              'पेमेंट, QR, स्ट्रीम पास या दुकान से जुड़ी किसी भी समस्या की शिकायत नीचे करें।'
             )}
           </p>
           <button
@@ -154,92 +169,143 @@ export const MyIssuesView: React.FC<MyIssuesViewProps> = ({ currentUser, languag
         </div>
       ) : (
         <div className="space-y-3">
-          {issues.map((ticket) => (
-            <div
-              key={ticket.id}
-              className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm hover:border-slate-300 dark:hover:border-slate-700 transition-all space-y-3"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400">
-                    #{ticket.id.slice(0, 8)}
-                  </span>
-                  <span className="text-xs font-semibold px-2 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded">
-                    {ticket.category === 'payment'
-                      ? tr(language, '💳 পেমেন্ট সংক্রান্ত', '💳 Payment', '💳 पेमेंट')
-                      : ticket.category === 'streaming'
-                      ? tr(language, '🎬 স্ট্রিম পাস', '🎬 Stream Pass', '🎬 स्ट्रीम')
-                      : ticket.category === 'shop_order'
-                      ? tr(language, '🛍️ অর্ডার ও দোকান', '🛍️ Order', '🛍️ आर्डर')
-                      : ticket.category}
-                  </span>
+          {issues.map((ticket) => {
+            const ticketUtr = ticket.extractedUtr || ticket.utr;
+            return (
+              <div
+                key={ticket.id}
+                className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm hover:border-slate-300 dark:hover:border-slate-700 transition-all space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400">
+                      #{ticket.id.slice(0, 8)}
+                    </span>
+                    <span className="text-xs font-semibold px-2 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded">
+                      {ticket.category === 'payment'
+                        ? tr(language, '💳 পেমেন্ট সংক্রান্ত', '💳 Payment', '💳 पेमेंट')
+                        : ticket.category === 'streaming'
+                        ? tr(language, '🎬 স্ট্রিম পাস', '🎬 Stream Pass', '🎬 स्ट्रीम')
+                        : ticket.category === 'shop_order'
+                        ? tr(language, '🛍️ অর্ডার ও দোকান', '🛍️ Order', '🛍️ आर्डर')
+                        : ticket.category}
+                    </span>
+                    <span className="text-[11px] font-semibold px-2 py-0.5 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 rounded">
+                      {ticket.targetRole === 'shop_owner'
+                        ? `🏪 ${ticket.shopName || 'Shop Owner'}`
+                        : '🛡️ App Owner'}
+                    </span>
+                  </div>
+                  {getStatusBadge(ticket.status)}
                 </div>
-                {getStatusBadge(ticket.status)}
-              </div>
 
-              <div>
-                <h4 className="text-sm font-bold text-slate-900 dark:text-white">{ticket.subject}</h4>
-                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 whitespace-pre-wrap">
-                  {ticket.description}
-                </p>
-              </div>
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white">{ticket.subject}</h4>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 whitespace-pre-wrap">
+                    {ticket.description}
+                  </p>
+                </div>
 
-              {/* Payment Proof / Extracted details */}
-              {(ticket.extractedUtr || ticket.paymentAmount || ticket.paymentProofUrl) && (
-                <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="space-y-0.5">
-                    {ticket.extractedUtr && (
-                      <p className="text-slate-700 dark:text-slate-300">
-                        <strong>UTR:</strong>{' '}
-                        <span className="font-mono font-bold text-blue-600 dark:text-blue-400">
-                          {ticket.extractedUtr}
-                        </span>
+                {(ticketUtr ||
+                  ticket.paymentAmount ||
+                  ticket.paymentProofUrl ||
+                  ticket.orderId ||
+                  ticket.paymentDate ||
+                  ticket.paymentTime ||
+                  ticket.paymentApp ||
+                  ticket.payerName ||
+                  ticket.payeeName ||
+                  ticket.receiptStatus) && (
+                  <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="space-y-0.5">
+                      {ticketUtr && (
+                        <p className="text-slate-700 dark:text-slate-300">
+                          <strong>Transaction ID / UTR:</strong>{' '}
+                          <span className="font-mono font-bold text-blue-600 dark:text-blue-400">
+                            {ticketUtr}
+                          </span>
+                        </p>
+                      )}
+                      {(ticket.paymentAmount || ticket.paymentApp) ? (
+                        <p className="text-slate-700 dark:text-slate-300">
+                          {ticket.paymentAmount ? (
+                            <>
+                              <strong>{tr(language, 'টাকা:', 'Amount:', 'राशि:')}</strong> ₹{ticket.paymentAmount}
+                            </>
+                          ) : null}
+                          {ticket.paymentApp ? `${ticket.paymentAmount ? ' • ' : ''}${ticket.paymentApp}` : ''}
+                        </p>
+                      ) : null}
+                      {(ticket.paymentDate || ticket.paymentTime) && (
+                        <p className="text-slate-600 dark:text-slate-400 text-[11px]">
+                          <strong>{tr(language, 'তারিখ ও সময়:', 'Date & Time:', 'तिथि व समय:')}</strong>{' '}
+                          {[ticket.paymentDate, ticket.paymentTime].filter(Boolean).join(' • ')}
+                        </p>
+                      )}
+                      {ticket.payerName && (
+                        <p className="text-slate-700 dark:text-slate-300">
+                          <strong>{tr(language, 'প্রেরক:', 'Paid By:', 'भुगतानकर्ता:')}</strong> {ticket.payerName}
+                        </p>
+                      )}
+                      {ticket.payeeName && (
+                        <p className="text-slate-700 dark:text-slate-300">
+                          <strong>{tr(language, 'প্রাপক:', 'Payee:', 'प्राप्तकर्ता:')}</strong> {ticket.payeeName}
+                        </p>
+                      )}
+                      {ticket.receiptStatus && (
+                        <p className="text-slate-700 dark:text-slate-300">
+                          <strong>{tr(language, 'রসিদ স্ট্যাটাস:', 'Receipt Status:', 'रसीद स्थिति:')}</strong>{' '}
+                          <span className="font-semibold text-emerald-600 dark:text-emerald-400">{ticket.receiptStatus}</span>
+                        </p>
+                      )}
+                      {ticket.orderId && (
+                        <p className="text-slate-600 dark:text-slate-400 text-[11px] font-mono">
+                          Order ID: {ticket.orderId}
+                        </p>
+                      )}
+                    </div>
+
+                    {ticket.paymentProofUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedTicket(ticket)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold cursor-pointer hover:bg-slate-50"
+                      >
+                        <CreditCard className="w-3.5 h-3.5 text-blue-600" />
+                        <span>{tr(language, 'রসিদ দেখুন', 'View Proof', 'रसीद देखें')}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {ticket.resolutionNote && (
+                  <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-xl space-y-1">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      <span>
+                        {ticket.targetRole === 'shop_owner'
+                          ? tr(language, 'দোকানদার / ওনারের সমাধান বার্তা:', 'Resolution Message:', 'समाधान संदेश:')
+                          : tr(language, 'অ্যাপ ওনারের বার্তা ও সমাধান:', 'Message from App Owner:', 'ऐप ओनर का समाधान संदेश:')}
+                      </span>
+                    </div>
+                    <p className="text-xs text-emerald-900 dark:text-emerald-200 whitespace-pre-wrap pl-5">
+                      {ticket.resolutionNote}
+                    </p>
+                    {ticket.resolvedAt && (
+                      <p className="text-[10px] text-emerald-700/80 dark:text-emerald-400 pl-5">
+                        {new Date(ticket.resolvedAt).toLocaleString()}
                       </p>
                     )}
-                    {ticket.paymentAmount ? (
-                      <p className="text-slate-700 dark:text-slate-300">
-                        <strong>{tr(language, 'টাকা:', 'Amount:', 'राशि:')}</strong> ₹{ticket.paymentAmount}
-                      </p>
-                    ) : null}
                   </div>
+                )}
 
-                  {ticket.paymentProofUrl && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedTicket(ticket)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold cursor-pointer hover:bg-slate-50"
-                    >
-                      <CreditCard className="w-3.5 h-3.5 text-blue-600" />
-                      <span>{tr(language, 'রসিদ দেখুন', 'View Proof', 'रसीद देखें')}</span>
-                    </button>
-                  )}
+                <div className="text-[10px] text-slate-400 flex items-center justify-between pt-1">
+                  <span>{new Date(ticket.createdAt).toLocaleString()}</span>
+                  {ticket.userEmail && <span>Gmail: {ticket.userEmail}</span>}
                 </div>
-              )}
-
-              {/* App Owner Resolution Box */}
-              {ticket.resolutionNote && (
-                <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-xl space-y-1">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-800 dark:text-emerald-300">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                    <span>{tr(language, 'অ্যাপ ওনারের বার্তা ও সমাধান:', 'Message from App Owner:', 'ऐप ओनर का समाधान संदेश:')}</span>
-                  </div>
-                  <p className="text-xs text-emerald-900 dark:text-emerald-200 whitespace-pre-wrap pl-5">
-                    {ticket.resolutionNote}
-                  </p>
-                  {ticket.resolvedAt && (
-                    <p className="text-[10px] text-emerald-700/80 dark:text-emerald-400 pl-5">
-                      {new Date(ticket.resolvedAt).toLocaleString()}
-                    </p>
-                  )}
-                </div>
-              )}
-
-              <div className="text-[10px] text-slate-400 flex items-center justify-between pt-1">
-                <span>{new Date(ticket.createdAt).toLocaleString()}</span>
-                {ticket.userEmail && <span>Gmail: {ticket.userEmail}</span>}
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -266,9 +332,9 @@ export const MyIssuesView: React.FC<MyIssuesViewProps> = ({ currentUser, languag
                 className="max-h-[65vh] w-auto rounded-lg object-contain"
               />
             </div>
-            {selectedTicket.extractedUtr && (
+            {(selectedTicket.extractedUtr || selectedTicket.utr) && (
               <p className="text-center text-xs font-mono font-bold text-slate-700 dark:text-slate-300">
-                UTR: {selectedTicket.extractedUtr}
+                Transaction ID / UTR: {selectedTicket.extractedUtr || selectedTicket.utr}
               </p>
             )}
           </div>
@@ -281,6 +347,7 @@ export const MyIssuesView: React.FC<MyIssuesViewProps> = ({ currentUser, languag
         onClose={() => setShowReportModal(false)}
         currentUser={currentUser}
         language={language}
+        shops={shops}
         onSubmitted={() => {
           loadIssues();
         }}

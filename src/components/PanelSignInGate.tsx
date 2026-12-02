@@ -615,7 +615,7 @@ export const PanelSignInGate: React.FC<PanelSignInGateProps> = ({
                 required
                 value={regEmail}
                 onChange={(e) => setRegEmail(e.target.value)}
-                placeholder="Gmail *"
+                placeholder={tr(language, 'Gmail ঠিকানা *', 'Gmail *', 'Gmail *')}
                 className="w-full px-3.5 py-2 text-sm border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 rounded-xl"
               />
               <div className="relative">
@@ -631,7 +631,7 @@ export const PanelSignInGate: React.FC<PanelSignInGateProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowRegPwd((v) => !v)}
-                  aria-label="Toggle register password"
+                  aria-label={tr(language, 'পাসওয়ার্ড দেখান/লুকান', 'Toggle password visibility', 'पासवर्ड दिखाएं/छुपाएं')}
                   className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
                 >
                   {showRegPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -742,7 +742,7 @@ export const PanelSignInGate: React.FC<PanelSignInGateProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowPwd((v) => !v)}
-                    aria-label="Toggle password"
+                    aria-label={tr(language, 'পাসওয়ার্ড দেখান/লুকান', 'Toggle password visibility', 'पासवर्ड दिखाएं/छुपाएं')}
                     className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
                   >
                     {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}

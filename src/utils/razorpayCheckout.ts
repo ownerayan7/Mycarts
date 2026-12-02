@@ -272,23 +272,49 @@ export async function getServerEmailStatus(): Promise<{
   ok: boolean;
   configured: boolean;
   provider: 'resend' | 'smtp' | 'none';
+  hasSmtp?: boolean;
   senderEmail: string | null;
+  hasResendKey?: boolean;
+  resendKeyMasked?: string | null;
+  needsResendKey?: boolean;
 }> {
   return apiRequest('/api/notifications/email-status');
 }
 
 export async function configureServerEmail(params: {
   smtpUser: string;
-  smtpPass: string;
-  smtpHost?: string;
-  smtpPort?: number;
+  resendKey?: string;
   emailFrom?: string;
-}): Promise<{ ok: boolean; configured: boolean; provider: string; senderEmail: string }> {
+}): Promise<{
+  ok: boolean;
+  configured: boolean;
+  provider: 'resend' | 'smtp' | 'none';
+  hasSmtp?: boolean;
+  senderEmail: string;
+  hasResendKey?: boolean;
+  resendKeyMasked?: string | null;
+  needsResendKey?: boolean;
+}> {
   const authHeaders = await getFirebaseIdTokenHeader();
   return apiRequest('/api/notifications/configure-email', {
     method: 'POST',
     headers: authHeaders,
     body: JSON.stringify(params),
+  });
+}
+
+export async function sendTestServerEmail(to?: string): Promise<{
+  ok: boolean;
+  emailSent: boolean;
+  provider: 'resend' | 'smtp' | 'none';
+  reason?: string;
+  recipient?: string;
+}> {
+  const authHeaders = await getFirebaseIdTokenHeader();
+  return apiRequest('/api/notifications/test-email', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ to }),
   });
 }
 

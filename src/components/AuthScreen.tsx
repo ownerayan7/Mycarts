@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { isAdminEmail, PRIMARY_OWNER_MOBILE } from '../firebaseConfig';
-import { reverseGeocodeCoords } from '../api';
+import {
+  detectLocationAndAddress,
+  GpsDetectError,
+  type DetectedLocationResult,
+} from '../utils/gpsLocation';
 import { DEFAULT_HERO_COPY, pickLocalized, t, tr } from '../i18n';
 import type { AppConfig, Language, RoleInvite, ThemeMode, UserProfile } from '../types';
 import {
@@ -169,6 +173,33 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setAreaName(pendingInvite.areaName);
     }
   }, [firebaseUser?.displayName, pendingInvite, name, mobile, pinCode, areaName]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const mode = params.get('mode');
+      const code = params.get('oobCode');
+      const paramEmail = params.get('email');
+      if (mode === 'resetPassword' || code || paramEmail) {
+        setAuthMode('forgot');
+        setShowResetCodeStep(true);
+        if (code) {
+          setResetCodeInput(code);
+        }
+        if (paramEmail) {
+          setResetIdentifier(paramEmail);
+        }
+        setInfoMsg(
+          tr(
+            language,
+            'পাসওয়ার্ড রিসেট লিংক থেকে এসেছেন। নিচের বক্সে আপনার নতুন পাসওয়ার্ড দিয়ে রিসেট সম্পন্ন করুন।',
+            'Password reset link active. Enter your new password below to complete reset.',
+            'पासवर्ड रीसेट लिंक सक्रिय है। नीचे अपना नया पासवर्ड दर्ज करें।'
+          )
+        );
+      }
+    }
+  }, [language]);
 
   const LEGACY_TAGLINE = 'আপনার এলাকার বিশ্বস্ত দোকান ও ডেলিভারি হাব';
   const LEGACY_DESC =
@@ -455,47 +486,42 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   };
 
-  const handleGpsAutoDetect = () => {
-    if (!navigator.geolocation) {
-      setError(
-        tr(
-          language,
-          'আপনার ডিভাইসে GPS কাজ করছে না।',
-          'GPS is not supported on this device.',
-          'आपके डिवाइस पर GPS समर्थित नहीं है।'
-        )
-      );
-      return;
+  const applyDetectedOnboardingLocation = (res: DetectedLocationResult) => {
+    setCoords({ lat: res.lat, lng: res.lng });
+    if (res.pinCode && res.pinCode.length === 6) setPinCode(res.pinCode);
+    if (res.areaName) setAreaName(res.areaName);
+    if (res.fullAddress) setAddress(res.fullAddress);
+    if (res.pinCode || res.areaName || res.fullAddress) {
+      setGpsMsg(t(language, 'gpsSuccess'));
+      setTimeout(() => setGpsMsg(''), 4000);
     }
+  };
+
+  const handleGpsAutoDetect = async () => {
+    if (gpsLoading) return;
     setError('');
     setGpsLoading(true);
     setGpsMsg(t(language, 'gpsDetecting'));
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        try {
-          const lat = pos.coords.latitude;
-          const lng = pos.coords.longitude;
-          setCoords({ lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) });
-          const res = await reverseGeocodeCoords(lat, lng);
-          if (res.pinCode) setPinCode(res.pinCode);
-          if (res.areaName) setAreaName(res.areaName);
-          if (res.fullAddress && !address) setAddress(res.fullAddress);
-          setGpsMsg(t(language, 'gpsSuccess'));
-          setTimeout(() => setGpsMsg(''), 4000);
-        } catch {
-          setGpsMsg('');
-          setError(t(language, 'gpsFailed'));
-        } finally {
-          setGpsLoading(false);
-        }
-      },
-      () => {
-        setGpsLoading(false);
-        setGpsMsg('');
+    try {
+      const res = await detectLocationAndAddress();
+      applyDetectedOnboardingLocation(res);
+    } catch (err: any) {
+      setGpsMsg('');
+      if (err instanceof GpsDetectError && err.code === 'UNSUPPORTED') {
+        setError(
+          tr(
+            language,
+            'আপনার ডিভাইসে GPS কাজ করছে না।',
+            'GPS is not supported on this device.',
+            'आपके डिवाइस पर GPS समर्थित नहीं है।'
+          )
+        );
+      } else {
         setError(t(language, 'gpsFailed'));
-      },
-      { enableHighAccuracy: true, timeout: 8000 }
-    );
+      }
+    } finally {
+      setGpsLoading(false);
+    }
   };
 
   return (
@@ -717,7 +743,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         <button
                           type="button"
                           onClick={() => setShowLoginPwd((v) => !v)}
-                          aria-label="Toggle password visibility"
+                          aria-label={tr(language, 'পাসওয়ার্ড দেখান/লুকান', 'Toggle password visibility', 'पासवर्ड दिखाएं/छुपाएं')}
                           className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
                         >
                           {showLoginPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -1245,9 +1271,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 language={language}
                 lat={coords.lat}
                 lng={coords.lng}
+                address={address || `${areaName}${pinCode ? `, PIN ${pinCode}` : ''}`}
                 title={t(language, 'pickLocationTitle')}
                 interactive={true}
                 onChange={(c) => setCoords(c)}
+                onLocationDetected={applyDetectedOnboardingLocation}
                 directionsLabel={t(language, 'getDirections')}
                 gpsButtonLabel={t(language, 'useCurrentLocation')}
               />

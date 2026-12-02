@@ -3,9 +3,12 @@ import { t, tr } from '../i18n';
 import { INDIAN_LANGUAGES } from '../locales/indianLanguages';
 import { auth, isAdminEmail } from '../firebaseConfig';
 import {
+  DEFAULT_LIVE_RAZORPAY_KEY_ID,
   cancelOrderByCustomerFirestore,
   getStreamPassSecretFirestore,
   hasPasswordProviderLinked,
+  purchaseStreamPassFirestore,
+  redeemCouponFirestore,
   removeCartItemFirestore,
   requestReturnByCustomerFirestore,
   saveOrUpdateAccountPassword,
@@ -24,7 +27,9 @@ import type {
   PaymentNotification,
   Review,
   SavedItem,
+  Shop,
   StreamPass,
+  StreamPassPlanDuration,
   StreamPassSecret,
   StreamPassSubscription,
   ThemeMode,
@@ -37,7 +42,10 @@ import { StreamPassModal } from './StreamPassModal';
 import { PaymentReceiptModal } from './PaymentReceiptModal';
 import { createServerRazorpayOrder, openRazorpayCheckout } from '../utils/razorpayCheckout';
 import { getValidityDisplayText, notifyPaymentEvent } from '../utils/paymentNotifications';
-import { evaluateCouponForStreamPass } from '../utils/couponUtils';
+import {
+  evaluateCouponForStreamPass,
+  formatCouponValueLabel,
+} from '../utils/couponUtils';
 import { validateUpiUtr } from '../utils/utrValidator';
 import { PolicyGuideContent, type PolicySectionId } from './PolicyGuideContent';
 import {
@@ -75,7 +83,15 @@ import {
   TicketPercent,
   Sparkles,
   HelpCircle,
+  Zap,
+  Loader2,
+  Crosshair,
 } from 'lucide-react';
+import {
+  detectLocationAndAddress,
+  GpsDetectError,
+  type DetectedLocationResult,
+} from '../utils/gpsLocation';
 import { MyIssuesView } from './MyIssuesView';
 import { IssueReportModal } from './IssueReportModal';
 
@@ -106,6 +122,7 @@ interface SettingsViewProps {
   streamSubs?: StreamPassSubscription[];
   config?: AppConfig;
   coupons?: Coupon[];
+  shops?: Shop[];
   paymentNotifications?: PaymentNotification[];
   onMarkNotificationRead?: (notifId: string) => void;
   onToggleSave: (itemType: 'product' | 'shop', itemId: string, shopId?: string) => void;
@@ -131,6 +148,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   streamSubs = [],
   config,
   coupons = [],
+  shops = [],
   paymentNotifications = [],
   onMarkNotificationRead,
   onToggleSave,
@@ -166,11 +184,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [planCouponInput, setPlanCouponInput] = useState<string>('');
   const [planAppliedCoupon, setPlanAppliedCoupon] = useState<Coupon | null>(null);
   const [planCouponError, setPlanCouponError] = useState<string>('');
+  const [directPayingKey, setDirectPayingKey] = useState<string>('');
+  const [directPayError, setDirectPayError] = useState<string>('');
   const [activeReceipt, setActiveReceipt] = useState<PaymentNotification | null>(null);
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [reportModalOrderId, setReportModalOrderId] = useState('');
   const [reportModalUtr, setReportModalUtr] = useState('');
   const [reportModalAmount, setReportModalAmount] = useState(0);
+  const [reportModalTargetRole, setReportModalTargetRole] = useState<'app_owner' | 'shop_owner'>('app_owner');
+  const [reportModalShopId, setReportModalShopId] = useState('');
+  const [reportModalShopName, setReportModalShopName] = useState('');
 
   // Inline Rate & Review State for Delivered Orders
   const [openReviewOrderId, setOpenReviewOrderId] = useState<string>('');
@@ -187,8 +210,59 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [secNotice, setSecNotice] = useState('');
   const [secError, setSecError] = useState('');
   const [passwordLinked, setPasswordLinked] = useState(() => hasPasswordProviderLinked(auth.currentUser));
+  const [addrGpsLoading, setAddrGpsLoading] = useState(false);
+  const [addrGpsNotice, setAddrGpsNotice] = useState('');
+  const [addrGpsError, setAddrGpsError] = useState('');
 
   const dirtyProfileRef = useRef(false);
+
+  const applyDetectedDeliveryLocation = (loc: DetectedLocationResult) => {
+    dirtyProfileRef.current = true;
+    setCoords({ lat: loc.lat, lng: loc.lng });
+    if (loc.pinCode && loc.pinCode.length === 6) setPinCode(loc.pinCode);
+    if (loc.areaName) setAreaName(loc.areaName);
+    if (loc.fullAddress) setAddress(loc.fullAddress);
+    setAddrGpsError('');
+    if (loc.pinCode || loc.areaName || loc.fullAddress) {
+      setAddrGpsNotice(
+        tr(
+          language,
+          `লোকেশন অটো-ডিটেক্ট হয়েছে!${loc.pinCode ? ` PIN: ${loc.pinCode}` : ''}${loc.areaName ? ` (${loc.areaName})` : ''} — সেভ করতে নিচে Save Changes দিন।`,
+          `Location auto-filled!${loc.pinCode ? ` PIN: ${loc.pinCode}` : ''}${loc.areaName ? ` (${loc.areaName})` : ''} — Click Save Changes below.`,
+          `लोकेशन ऑटो-फिल हो गई!${loc.pinCode ? ` PIN: ${loc.pinCode}` : ''}${loc.areaName ? ` (${loc.areaName})` : ''} — सेव करने के लिए नीचे क्लिक करें।`
+        )
+      );
+    }
+  };
+
+  const handleAutoDetectDeliveryAddress = async () => {
+    if (addrGpsLoading) return;
+    setAddrGpsLoading(true);
+    setAddrGpsError('');
+    setAddrGpsNotice('');
+    try {
+      const detected = await detectLocationAndAddress();
+      applyDetectedDeliveryLocation(detected);
+    } catch (err: any) {
+      setAddrGpsError(
+        err instanceof GpsDetectError && err.code === 'PERMISSION_DENIED'
+          ? tr(
+              language,
+              'GPS পারমিশন ব্লক করা আছে। ব্রাউজারে লোকেশন Allow করে আবার চেষ্টা করুন।',
+              'Location permission denied. Allow location access in browser and try again.',
+              'लोकेशन अनुमति अस्वीकृत हुई। ब्राउज़र में लोकेशन Allow करके पुनः प्रयास करें।'
+            )
+          : tr(
+              language,
+              'GPS দিয়ে লোকেশন পাওয়া যায়নি। ডিভাইসের Location অন করুন বা নিচে হাতে লিখুন।',
+              'Could not auto-detect location. Turn on GPS or fill in manually.',
+              'GPS से लोकेशन नहीं मिल सकी। कृपया लोकेशन ऑन करें या मैन्युअल भरें।'
+            )
+      );
+    } finally {
+      setAddrGpsLoading(false);
+    }
+  };
 
   const isAppOwner = useMemo(() => {
     return Boolean(
@@ -244,13 +318,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       )
       .sort((a, b) => Number(Boolean(b.isAllAccess || b.packType === 'all_access')) - Number(Boolean(a.isAllAccess || a.packType === 'all_access')));
   }, [streamPasses]);
-  const streamCoupons = useMemo(
-    () =>
-      coupons.filter(
-        (c) => c.isActive && (!c.appliesTo || c.appliesTo === 'all' || c.appliesTo === 'stream_pass')
-      ),
-    [coupons]
-  );
+  const isStreamCouponsEnabled =
+    config?.couponsEnabled !== false && config?.streamCouponsEnabled !== false;
+  const maxStreamPassTierPrice = useMemo(() => {
+    let maxPrice = 0;
+    for (const p of paidStreamPasses) {
+      maxPrice = Math.max(
+        maxPrice,
+        p.priceYearly ?? 0,
+        p.priceMonthly ?? 0,
+        p.price7Days ?? 0,
+        p.passPrice ?? 0
+      );
+    }
+    return Math.max(maxPrice, 100);
+  }, [paidStreamPasses]);
   const freeLivePasses = useMemo(
     () =>
       streamPasses.filter(
@@ -345,21 +427,55 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const isUpiPaid =
       order.paymentMode === 'UPI' &&
       (order.paymentStatus === 'Paid' || order.paymentStatus === 'Checking');
-    setNotice(
-      isUpiPaid
-        ? tr(
-            language,
-            `অর্ডার ${orderId} ক্যানসেল হয়েছে। দোকানদারকে ৩ দিনের মধ্যে UPI টাকা ফেরত দিতে হবে।`,
-            `Order ${orderId} cancelled. Shop Owner must refund your UPI payment within 3 days.`,
-            `ऑर्डर ${orderId} कैंसल हो गया है। दुकानदार को 3 दिनों के भीतर UPI रिफंड करना होगा।`
-          )
-        : tr(
-            language,
-            `অর্ডার ${orderId} ক্যানসেল হয়েছে।`,
-            `Order ${orderId} cancelled.`,
-            `ऑर्डर ${orderId} कैंसल हो गया है।`
-          )
-    );
+
+    const cancelMsg = isUpiPaid
+      ? tr(
+          language,
+          `অর্ডার ${orderId} ক্যানসেল হয়েছে। দোকানদারকে ৩ দিনের মধ্যে UPI টাকা ফেরত দিতে হবে।`,
+          `Order ${orderId} cancelled. Shop Owner must refund your UPI payment within 3 days.`,
+          `ऑर्डर ${orderId} कैंसल हो गया है। दुकानदार को 3 दिनों के भीतर UPI रिफंड करना होगा।`
+        )
+      : tr(
+          language,
+          `অর্ডার ${orderId} ক্যানসেল হয়েছে।`,
+          `Order ${orderId} cancelled.`,
+          `ऑर्डर ${orderId} कैंसल हो गया है।`
+        );
+    setNotice(cancelMsg);
+
+    const custEmail = order.customerEmail || user.email || auth.currentUser?.email;
+    if (custEmail) {
+      void notifyPaymentEvent({
+        language,
+        recipientUid: user.id,
+        recipientEmail: custEmail,
+        recipientName: order.customerName || user.name,
+        category: 'customer_order',
+        itemTitle: `${order.shopName} (${order.items.length} ${tr(language, 'টি পণ্য', 'items', 'आइटम')})`,
+        orderId: order.id,
+        shopName: order.shopName,
+        orderItems: order.items.map((i) => ({ name: i.name, quantity: i.quantity, price: i.price })),
+        subtotal: order.subtotal,
+        deliveryFee: order.deliveryFee,
+        deliveryType: order.deliveryType,
+        deliveryAddress: order.customerAddress,
+        originalAmount: order.subtotal + order.deliveryFee,
+        discountAmount: order.discountAmount || 0,
+        couponCode: order.couponCode,
+        amountPaid: order.totalAmount,
+        paymentMethod:
+          order.paymentMode === 'COD'
+            ? 'Cash on Delivery (COD)'
+            : order.paymentRef?.startsWith('pay_')
+              ? 'Razorpay'
+              : 'UPI / QR',
+        paymentRef: order.paymentRef || order.id,
+        paymentStatus: 'rejected',
+        customStatusBadge: tr(language, 'অর্ডার বাতিল', 'Order Cancelled', 'ऑर्डर रद्द'),
+        statusMessage: cancelMsg,
+        refundAmount: isUpiPaid ? order.totalAmount : undefined,
+      }).catch(() => {});
+    }
   };
 
   const handleReturnOrder = async (orderId: string, reason: string, note: string) => {
@@ -452,7 +568,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setUtrInputs((prev) => ({ ...prev, [orderId]: '' }));
       const origAmt = (ord.subtotalBeforeDiscount || 0) > 0
         ? (ord.subtotalBeforeDiscount || 0) + (ord.deliveryFee || 0)
-        : ord.totalAmount + (ord.discountAmount || 0);
+        : (ord.subtotal || 0) + (ord.deliveryFee || 0);
       void notifyPaymentEvent({
         language,
         recipientUid: user.id,
@@ -460,6 +576,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         recipientName: ord.customerName || user.name,
         category: 'customer_order',
         itemTitle: `${ord.shopName} (${ord.items.length} ${tr(language, 'টি পণ্য', 'items', 'आइटम')})`,
+        orderId: ord.id,
+        shopName: ord.shopName,
+        orderItems: ord.items.map((i) => ({ name: i.name, quantity: i.quantity, price: i.price })),
+        subtotal: ord.subtotal,
+        deliveryFee: ord.deliveryFee,
+        deliveryType: ord.deliveryType,
+        deliveryAddress: ord.customerAddress,
         originalAmount: origAmt,
         discountAmount: ord.discountAmount || 0,
         couponCode: ord.couponCode,
@@ -527,7 +650,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             );
             const origAmt = (ord.subtotalBeforeDiscount || 0) > 0
               ? (ord.subtotalBeforeDiscount || 0) + (ord.deliveryFee || 0)
-              : ord.totalAmount + (ord.discountAmount || 0);
+              : (ord.subtotal || 0) + (ord.deliveryFee || 0);
             void notifyPaymentEvent({
               language,
               recipientUid: user.id,
@@ -535,11 +658,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               recipientName: ord.customerName || user.name,
               category: 'customer_order',
               itemTitle: `${ord.shopName} (${ord.items.length} ${tr(language, 'টি পণ্য', 'items', 'आइटम')})`,
+              orderId: ord.id,
+              shopName: ord.shopName,
+              orderItems: ord.items.map((i) => ({ name: i.name, quantity: i.quantity, price: i.price })),
+              subtotal: ord.subtotal,
+              deliveryFee: ord.deliveryFee,
+              deliveryType: ord.deliveryType,
+              deliveryAddress: ord.customerAddress,
               originalAmount: origAmt,
               discountAmount: ord.discountAmount || 0,
               couponCode: ord.couponCode,
               amountPaid: ord.totalAmount,
-              paymentMethod: 'Razorpay Live',
+              paymentMethod: shopRzpKey.startsWith('rzp_test_') ? 'Razorpay (Test)' : 'Razorpay',
               paymentRef: response.razorpay_payment_id,
               paymentStatus: finalPayStatus === 'Paid' ? 'paid' : 'checking',
               approvalPendingFrom: finalPayStatus === 'Paid' ? 'none' : 'shop_owner',
@@ -834,9 +964,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 setReportModalOrderId(ord.id);
                 setReportModalUtr(ord.paymentRef || '');
                 setReportModalAmount(ord.totalAmount);
+                setReportModalTargetRole(ord.shopId ? 'shop_owner' : 'app_owner');
+                setReportModalShopId(ord.shopId || '');
+                setReportModalShopName(ord.shopName || '');
                 setReportModalOpen(true);
               }}
-              title={tr(language, 'পেমেন্ট বা অর্ডারে সমস্যা? অভিযোগ জানান', 'Issue with payment or order? Report to App Owner', 'ऑर्डर या पेमेंट में समस्या? शिकायत दर्ज करें')}
+              title={tr(language, 'পেমেন্ট বা অর্ডারে সমস্যা? অভিযোগ জানান', 'Issue with payment or order? Report to Shop / App Owner', 'ऑर्डर या पेमेंट में समस्या? शिकायत दर्ज करें')}
               className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 dark:text-slate-300 bg-slate-100 hover:bg-red-50 dark:bg-slate-800 dark:hover:bg-red-950/40 hover:text-red-700 dark:hover:text-red-400 border border-slate-200 dark:border-slate-700 rounded-lg shrink-0 cursor-pointer transition-colors"
             >
               <HelpCircle className="w-3.5 h-3.5 shrink-0" />
@@ -1608,7 +1741,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </p>
                 </div>
 
-                {/* Coupon Pre-Check & Quick Offer Chips */}
+                {/* Private Coupon Code Input */}
                 <div className="p-3.5 rounded-2xl border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/70 dark:bg-indigo-950/30 space-y-2.5">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-900 dark:text-indigo-200">
                     <TicketPercent className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
@@ -1621,10 +1754,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       )}
                     </span>
                   </div>
-                  {planAppliedCoupon ? (
+                  {!isStreamCouponsEnabled ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 italic">
+                      {tr(
+                        language,
+                        'স্ট্রিমিং প্যাক কুপন সিস্টেম বর্তমানে বন্ধ রয়েছে।',
+                        'Stream pass coupons are currently paused.',
+                        'स्ट्रीमिंग कूपन सिस्टम वर्तमान में बंद है।'
+                      )}
+                    </p>
+                  ) : planAppliedCoupon ? (
                     <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-100 dark:bg-emerald-950/70 border border-emerald-300 dark:border-emerald-700 text-xs font-bold text-emerald-900 dark:text-emerald-200">
                       <span>
-                        ✓ {planAppliedCoupon.code} ({planAppliedCoupon.discountType === 'percent' ? `${planAppliedCoupon.discountValue}%` : `₹${planAppliedCoupon.discountValue}`} {tr(language, 'ছাড়', 'OFF', 'छूट')})
+                        ✓ {planAppliedCoupon.code} ({formatCouponValueLabel(planAppliedCoupon, language)})
                       </span>
                       <button
                         type="button"
@@ -1653,13 +1795,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          const sampleBase =
-                            paidStreamPasses[0]?.priceMonthly ??
-                            paidStreamPasses[0]?.price7Days ??
-                            paidStreamPasses[0]?.priceYearly ??
-                            paidStreamPasses[0]?.passPrice ??
-                            100;
-                          const ev = evaluateCouponForStreamPass(coupons, planCouponInput, Math.max(sampleBase, 100), language);
+                          const ev = evaluateCouponForStreamPass(coupons, planCouponInput, maxStreamPassTierPrice, language);
                           if (ev.ok) {
                             setPlanAppliedCoupon(ev.coupon);
                             setPlanCouponInput(ev.coupon.code);
@@ -1675,31 +1811,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </button>
                     </div>
                   )}
-                  {planCouponError && (
+                  {isStreamCouponsEnabled && planCouponError && (
                     <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">{planCouponError}</p>
                   )}
-                  {streamCoupons.length > 0 && !planAppliedCoupon && (
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                      <span className="text-[11px] font-semibold text-indigo-800 dark:text-indigo-300">
-                        {tr(language, 'অফার কোড:', 'Available Offers:', 'उपलब्ध कूपन:')}
-                      </span>
-                      {streamCoupons.slice(0, 5).map((sc) => (
-                        <button
-                          key={sc.id}
-                          type="button"
-                          onClick={() => {
-                            setPlanCouponInput(sc.code);
-                            setPlanAppliedCoupon(sc);
-                            setPlanCouponError('');
-                          }}
-                          className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 text-[11px] font-mono font-bold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 cursor-pointer"
-                        >
-                          {sc.code} ({sc.discountType === 'percent' ? `${sc.discountValue}%` : `₹${sc.discountValue}`})
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
+
+                {directPayError && (
+                  <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                    {directPayError}
+                  </div>
+                )}
 
                 {/* Paid Stream Subscription Cards */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1713,9 +1834,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                     const calcPreview = (base?: number) => {
                       if (base === undefined) return null;
-                      if (!planAppliedCoupon) return { base, final: base };
+                      if (!isStreamCouponsEnabled || !planAppliedCoupon) return { base, final: base, discount: 0 };
                       const res = evaluateCouponForStreamPass([planAppliedCoupon], planAppliedCoupon.code, base, language);
-                      return res.ok ? { base, final: res.finalAmount } : { base, final: base };
+                      return res.ok
+                        ? { base, final: res.finalAmount, discount: res.discountAmount }
+                        : { base, final: base, discount: 0 };
                     };
 
                     const tier7 = calcPreview(sp.price7Days);
@@ -1725,6 +1848,186 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       tier7 === null && tier30 === null && tier365 === null
                         ? calcPreview(sp.passPrice)
                         : null;
+
+                    const handleDirectSubscribePackTier = async (
+                      tierKey: string,
+                      baseAmount: number,
+                      finalAmount: number,
+                      discountAmount: number,
+                      durationDays: number,
+                      planDuration: StreamPassPlanDuration,
+                      tierLabel: string
+                    ) => {
+                      if (directPayingKey) return;
+                      const key = `${sp.id}_${tierKey}`;
+                      setDirectPayingKey(key);
+                      setDirectPayError('');
+
+                      const finalizeActivation = async (
+                        method: 'razorpay' | 'free',
+                        paymentRef: string
+                      ) => {
+                        const { secret: fetchedSecret } = await purchaseStreamPassFirestore({
+                          user,
+                          pass: sp,
+                          amountPaid: finalAmount,
+                          originalAmount: planAppliedCoupon && discountAmount > 0 ? baseAmount : undefined,
+                          discountAmount: planAppliedCoupon && discountAmount > 0 ? discountAmount : undefined,
+                          couponCode: planAppliedCoupon && discountAmount > 0 ? planAppliedCoupon.code : undefined,
+                          paymentMethod: method,
+                          paymentRef,
+                          status: 'active',
+                          planDuration,
+                          durationDays,
+                          isAllAccess: sp.isAllAccess,
+                          packType: sp.packType,
+                        });
+                        if (planAppliedCoupon && discountAmount > 0) {
+                          await redeemCouponFirestore(planAppliedCoupon.id).catch(() => {});
+                        }
+                        if (fetchedSecret) {
+                          setSecretsByPassId((prev) => ({ ...prev, [sp.id]: fetchedSecret }));
+                        }
+                        const expiresAtIso =
+                          durationDays > 0
+                            ? new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString()
+                            : undefined;
+                        void notifyPaymentEvent({
+                          language,
+                          recipientUid: user.id,
+                          recipientEmail: user.email || auth.currentUser?.email || undefined,
+                          recipientName: user.name,
+                          category: 'stream_pass',
+                          itemTitle: `${sp.title} (${tierLabel})`,
+                          originalAmount: baseAmount,
+                          discountAmount: planAppliedCoupon && discountAmount > 0 ? discountAmount : 0,
+                          couponCode: planAppliedCoupon && discountAmount > 0 ? planAppliedCoupon.code : undefined,
+                          amountPaid: finalAmount,
+                          paymentMethod: method === 'razorpay' ? 'Razorpay Live' : 'Free / Coupon',
+                          paymentRef,
+                          paymentStatus: 'paid',
+                          approvalPendingFrom: 'none',
+                          durationDays,
+                          planDuration,
+                          expiresAt: expiresAtIso,
+                          accessCode: fetchedSecret?.accessCode,
+                        }).then((rec) => setActiveReceipt(rec));
+                      };
+
+                      try {
+                        if (finalAmount <= 0) {
+                          const refStr = planAppliedCoupon ? `COUPON:${planAppliedCoupon.code}` : 'FREE_PASS';
+                          await finalizeActivation('free', refStr);
+                          setDirectPayingKey('');
+                          return;
+                        }
+
+                        const serverOrder = await createServerRazorpayOrder({
+                          scope: 'app_owner',
+                          keyId: config?.razorpayKeyId || DEFAULT_LIVE_RAZORPAY_KEY_ID,
+                          amountRupees: finalAmount,
+                          receipt: `sp_${sp.id}_${tierKey}_${Date.now()}`,
+                        });
+
+                        await openRazorpayCheckout({
+                          keyId: serverOrder.keyId || config?.razorpayKeyId || DEFAULT_LIVE_RAZORPAY_KEY_ID,
+                          amountRupees: finalAmount,
+                          orderId: serverOrder.orderId,
+                          scope: 'app_owner',
+                          description: `${sp.title} (${tierLabel})`,
+                          prefillName: user.name,
+                          prefillEmail: user.email || auth.currentUser?.email || undefined,
+                          prefillContact: user.mobile,
+                          notes: {
+                            purpose: 'stream_pass',
+                            pass_id: sp.id,
+                            user_id: user.id,
+                            tier: planDuration,
+                            duration_days: String(durationDays),
+                          },
+                          onSuccess: async (resp) => {
+                            try {
+                              await finalizeActivation('razorpay', resp.razorpay_payment_id);
+                            } catch (err: any) {
+                              setDirectPayError(err?.message || 'Activation failed after payment');
+                            } finally {
+                              setDirectPayingKey('');
+                            }
+                          },
+                          onDismiss: () => setDirectPayingKey(''),
+                          onFailure: (msg) => {
+                            setDirectPayError(msg);
+                            setDirectPayingKey('');
+                          },
+                        });
+                      } catch (err: any) {
+                        setDirectPayError(
+                          err?.message ||
+                            tr(language, 'Razorpay চালু করা যায়নি', 'Failed to start Razorpay checkout', 'Razorpay शुरू नहीं हो सका')
+                        );
+                        setDirectPayingKey('');
+                      }
+                    };
+
+                    const renderTierPayButton = (
+                      tierKey: string,
+                      label: string,
+                      tier: { base: number; final: number; discount: number } | null,
+                      durationDays: number,
+                      planDuration: StreamPassPlanDuration
+                    ) => {
+                      if (!tier) return null;
+                      const isBusy = directPayingKey === `${sp.id}_${tierKey}`;
+                      const hasDiscount = tier.final < tier.base;
+                      return (
+                        <button
+                          key={tierKey}
+                          type="button"
+                          disabled={Boolean(directPayingKey)}
+                          onClick={() =>
+                            void handleDirectSubscribePackTier(
+                              tierKey,
+                              tier.base,
+                              tier.final,
+                              tier.discount,
+                              durationDays,
+                              planDuration,
+                              label
+                            )
+                          }
+                          title={tr(
+                            language,
+                            'চাপ দিলেই এই প্ল্যানের সরাসরি Razorpay পেমেন্ট খুলবে',
+                            'Tap to pay directly via Razorpay for this plan',
+                            'इस प्लान के लिए सीधे Razorpay से भुगतान करने के लिए टैप करें'
+                          )}
+                          className={`group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-[11px] font-mono font-bold border transition-all cursor-pointer active:scale-[0.98] disabled:opacity-60 ${
+                            isVip
+                              ? 'bg-white/15 hover:bg-amber-400 hover:text-slate-950 border-amber-300/50 text-amber-100'
+                              : hasDiscount
+                              ? 'bg-emerald-50 hover:bg-emerald-600 hover:text-white dark:bg-emerald-950/60 dark:hover:bg-emerald-600 border-emerald-400 dark:border-emerald-600 text-emerald-900 dark:text-emerald-200'
+                              : 'bg-indigo-50 hover:bg-indigo-700 hover:text-white dark:bg-slate-800 dark:hover:bg-indigo-600 border-indigo-200 dark:border-slate-700 text-indigo-950 dark:text-slate-100'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1 font-sans">
+                            {isBusy ? (
+                              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                            ) : (
+                              <Zap className="w-3 h-3 shrink-0 text-amber-500 group-hover:text-current" />
+                            )}
+                            <span>{label}</span>
+                          </span>
+                          <span className="flex items-center gap-1">
+                            {hasDiscount && (
+                              <span className="line-through opacity-60 text-[10px]">₹{tier.base}</span>
+                            )}
+                            <span className="font-black">
+                              {tier.final === 0 ? tr(language, 'ফ্রি', 'FREE', 'फ्री') : `₹${tier.final}`}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    };
 
                     return (
                       <div
@@ -1768,59 +2071,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             </p>
                           )}
 
-                          {/* Pack Tiers Price Summary */}
-                          <div className="flex flex-wrap gap-1.5 pt-1">
-                            {tier7 && (
-                              <span className={`px-2 py-1 rounded-lg text-[11px] font-mono font-bold border ${isVip ? 'bg-white/10 border-white/15 text-amber-200' : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'}`}>
-                                {tr(language, '৭ দিন:', '7D:', '7 दिन:')}{' '}
-                                {tier7.final < tier7.base ? (
-                                  <>
-                                    <span className="line-through opacity-60 mr-1">₹{tier7.base}</span>
-                                    ₹{tier7.final}
-                                  </>
-                                ) : (
-                                  `₹${tier7.base}`
-                                )}
-                              </span>
-                            )}
-                            {tier30 && (
-                              <span className={`px-2 py-1 rounded-lg text-[11px] font-mono font-bold border ${isVip ? 'bg-white/10 border-white/15 text-amber-200' : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'}`}>
-                                {tr(language, '৩০ দিন:', '30D:', '30 दिन:')}{' '}
-                                {tier30.final < tier30.base ? (
-                                  <>
-                                    <span className="line-through opacity-60 mr-1">₹{tier30.base}</span>
-                                    ₹{tier30.final}
-                                  </>
-                                ) : (
-                                  `₹${tier30.base}`
-                                )}
-                              </span>
-                            )}
-                            {tier365 && (
-                              <span className={`px-2 py-1 rounded-lg text-[11px] font-mono font-bold border ${isVip ? 'bg-white/10 border-white/15 text-amber-200' : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'}`}>
-                                {tr(language, '৩৬৫ দিন:', '365D:', '365 दिन:')}{' '}
-                                {tier365.final < tier365.base ? (
-                                  <>
-                                    <span className="line-through opacity-60 mr-1">₹{tier365.base}</span>
-                                    ₹{tier365.final}
-                                  </>
-                                ) : (
-                                  `₹${tier365.base}`
-                                )}
-                              </span>
-                            )}
-                            {tierFlat && (
-                              <span className={`px-2 py-1 rounded-lg text-[11px] font-mono font-bold border ${isVip ? 'bg-white/10 border-white/15 text-amber-200' : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'}`}>
-                                {tierFlat.final < tierFlat.base ? (
-                                  <>
-                                    <span className="line-through opacity-60 mr-1">₹{tierFlat.base}</span>
-                                    ₹{tierFlat.final}
-                                  </>
-                                ) : (
-                                  `₹${tierFlat.base}`
-                                )}
-                              </span>
-                            )}
+                          {/* 1-Tap Direct Razorpay Pack Tiers */}
+                          <div className="space-y-1.5 pt-1">
+                            <p className={`text-[10px] font-semibold ${isVip ? 'text-amber-200/90' : 'text-slate-500 dark:text-slate-400'}`}>
+                              {tr(
+                                language,
+                                'যেকোনো প্যাকের টাকায় চাপ দিলেই সরাসরি Razorpay খুলবে:',
+                                'Tap any plan price to pay directly via Razorpay:',
+                                'किसी भी प्लान के दाम पर टैप करते ही सीधे Razorpay खुलेगा:'
+                              )}
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {renderTierPayButton(
+                                '7d',
+                                tr(language, '৭ দিন', '7D', '7 दिन'),
+                                tier7,
+                                7,
+                                '7_days'
+                              )}
+                              {renderTierPayButton(
+                                '30d',
+                                tr(language, '৩০ দিন', '30D', '30 दिन'),
+                                tier30,
+                                30,
+                                'monthly'
+                              )}
+                              {renderTierPayButton(
+                                '365d',
+                                tr(language, '৩৬৫ দিন', '365D', '365 दिन'),
+                                tier365,
+                                365,
+                                'yearly'
+                              )}
+                              {renderTierPayButton(
+                                'flat',
+                                sp.validityNote || tr(language, 'প্যাক নিন', 'Buy Pack', 'पैक लें'),
+                                tierFlat,
+                                sp.durationDays ?? 0,
+                                sp.planDuration || 'lifetime'
+                              )}
+                            </div>
                           </div>
                         </div>
 
@@ -1836,8 +2126,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           <Sparkles className="w-3.5 h-3.5 shrink-0" />
                           <span>
                             {subValid
-                              ? tr(language, 'নতুন মেয়াদ নিন / দেখুন →', 'Watch / Renew Pack →', 'देखें / रिन्यू करें →')
-                              : tr(language, 'সাবস্ক্রাইব ও পেমেন্ট করুন →', 'Subscribe & Pay →', 'सब्सक्राइब व पेमेंट करें →')}
+                              ? tr(language, 'অন্য পেমেন্ট / দেখুন →', 'Watch / UPI QR →', 'देखें / अन्य पेमेंट →')
+                              : tr(language, 'UPI QR বা বিস্তারিত দেখুন →', 'More Options / UPI QR →', 'अन्य विकल्प / UPI QR →')}
                           </span>
                         </button>
                       </div>
@@ -2036,7 +2326,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 type="button"
                                 onClick={() => void removeCartItemFirestore(item.id)}
                                 className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
-                                aria-label="Remove item"
+                                aria-label={tr(language, 'আইটেম সরান', 'Remove item', 'आइटम हटाएं')}
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>
@@ -2229,7 +2519,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setSecShowPassword((v) => !v)}
-                      aria-label="Toggle password"
+                      aria-label={tr(language, 'পাসওয়ার্ড দেখান/লুকান', 'Toggle password visibility', 'पासवर्ड दिखाएं/छुपाएं')}
                       className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
                     >
                       {secShowPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -2265,7 +2555,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </p>
               )}
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-w-xl">
                 <button
                   type="button"
                   disabled={secSaving || secResetSending}
@@ -2335,14 +2625,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       setSecSaving(false);
                     }
                   }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold rounded-xl hover:opacity-90 cursor-pointer disabled:opacity-60"
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold rounded-xl hover:opacity-90 cursor-pointer disabled:opacity-60"
                 >
-                  <Lock className="w-3.5 h-3.5" />
-                  {secSaving
-                    ? '...'
-                    : passwordLinked
-                      ? tr(language, 'পাসওয়ার্ড আপডেট করুন', 'Update Password', 'पासवर्ड अपडेट करें')
-                      : tr(language, 'পাসওয়ার্ড সেভ করুন', 'Save Password', 'पासवर्ड सेव करें')}
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {secSaving
+                      ? '...'
+                      : passwordLinked
+                        ? tr(language, 'পাসওয়ার্ড আপডেট করুন', 'Update Password', 'पासवर्ड अपडेट करें')
+                        : tr(language, 'পাসওয়ার্ড সেভ করুন', 'Save Password', 'पासवर्ड सेव करें')}
+                  </span>
                 </button>
 
                 {(auth.currentUser?.email || user.email) && (
@@ -2371,17 +2663,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         setSecResetSending(false);
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-60"
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-60"
                   >
-                    <Mail className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
-                    {secResetSending
-                      ? '...'
-                      : tr(
-                          language,
-                          'Gmail-এ পাসওয়ার্ড রিসেট লিংক পাঠান',
-                          'Send Gmail Reset Link',
-                          'Gmail पर रीसेट लिंक भेजें'
-                        )}
+                    <Mail className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
+                    <span>
+                      {secResetSending
+                        ? '...'
+                        : tr(
+                            language,
+                            'Gmail-এ পাসওয়ার্ড রিসেট লিংক পাঠান',
+                            'Send Gmail Reset Link',
+                            'Gmail पर रीसेट लिंक भेजें'
+                          )}
+                    </span>
                   </button>
                 )}
               </div>
@@ -2476,18 +2770,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span>
                     {tr(
                       language,
-                      'Mycarts নীতিমালা ও যোগাযোগ (৫টি আলাদা পলিসি)',
-                      'Mycarts Policies & Contact Us (5 Separate Policies)',
-                      'Mycarts नीतियाँ और संपर्क (5 अलग नीतियाँ)'
+                      'Mycarts নীতিমালা ও যোগাযোগ (৬টি আলাদা পলিসি)',
+                      'Mycarts Policies & Contact Us (6 Separate Policies)',
+                      'Mycarts नीतियाँ और संपर्क (6 अलग नीतियाँ)'
                     )}
                   </span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   {tr(
                     language,
-                    '১. Return Policy · ২. Refund Policy · ৩. Privacy Policy · ৪. Disclaimer · ৫. About Us & Contact',
-                    '1. Return Policy · 2. Refund Policy · 3. Privacy Policy · 4. Disclaimer · 5. About Us & Contact',
-                    '1. रिटर्न पॉलिसी · 2. रिफंड पॉलिसी · 3. प्राइवेसी पॉलिसी · 4. डिस्क्लेमर · 5. हमारे बारे में व संपर्क'
+                    '১. Return Policy · ২. Refund Policy · ৩. Privacy Policy · ৪. Disclaimer · ৫. About Us & Contact · ৬. Issue Policy',
+                    '1. Return Policy · 2. Refund Policy · 3. Privacy Policy · 4. Disclaimer · 5. About Us & Contact · 6. Issue Policy',
+                    '1. रिटर्न पॉलिसी · 2. रिफंड पॉलिसी · 3. प्राइवेसी पॉलिसी · 4. डिस्क्लेमर · 5. हमारे बारे में · 6. शिकायत नीति'
                   )}
                 </p>
               </div>
@@ -2506,6 +2800,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <MyIssuesView
             currentUser={user}
             language={language}
+            shops={shops}
           />
         )}
 
@@ -2542,9 +2837,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {/* Delivery Address & Map Location */}
         {tab === 'address' && (
           <form onSubmit={handleSaveProfile} className="space-y-4">
-            <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-              {t(language, 'addressLocation')}
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                {t(language, 'addressLocation')}
+              </h2>
+              <button
+                type="button"
+                disabled={addrGpsLoading}
+                onClick={() => void handleAutoDetectDeliveryAddress()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-xs font-bold shadow-sm cursor-pointer disabled:opacity-60"
+              >
+                {addrGpsLoading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Crosshair className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {addrGpsLoading
+                    ? t(language, 'gpsDetecting')
+                    : tr(
+                        language,
+                        'GPS দিয়ে ঠিকানা ও PIN অটো-ডিটেক্ট করুন',
+                        'Auto-Detect Address & PIN via GPS',
+                        'GPS से पता व PIN ऑटो-डिटेक्ट करें'
+                      )}
+                </span>
+              </button>
+            </div>
+            {addrGpsError && (
+              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded-xl px-3 py-2">
+                {addrGpsError}
+              </p>
+            )}
+            {addrGpsNotice && (
+              <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-xl px-3 py-2 flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{addrGpsNotice}</span>
+              </p>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
@@ -2597,11 +2927,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               language={language}
               lat={coords.lat}
               lng={coords.lng}
+              address={address || `${areaName}${pinCode ? `, PIN ${pinCode}` : ''}`}
               interactive={true}
               onChange={(nextCoords) => {
                 dirtyProfileRef.current = true;
                 setCoords(nextCoords);
               }}
+              onLocationDetected={applyDetectedDeliveryLocation}
               heightClass="h-56"
               gpsButtonLabel={t(language, 'useCurrentLocation')}
               directionsLabel={t(language, 'getDirections')}
@@ -2802,9 +3134,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         onClose={() => setReportModalOpen(false)}
         currentUser={user}
         language={language}
+        shops={shops}
+        defaultCategory={reportModalShopId ? 'shop_order' : 'payment'}
         defaultOrderId={reportModalOrderId}
         defaultUtr={reportModalUtr}
         defaultAmount={reportModalAmount}
+        defaultTargetRole={reportModalTargetRole}
+        defaultShopId={reportModalShopId}
+        defaultShopName={reportModalShopName}
       />
     </div>
   );

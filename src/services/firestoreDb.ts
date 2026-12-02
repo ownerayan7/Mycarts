@@ -40,8 +40,10 @@ import {
   PRIMARY_ADMIN_EMAIL,
   PRIMARY_OWNER_MOBILE,
 } from '../firebaseConfig';
+import { apiRequest } from '../api';
 import { DEFAULT_HERO_COPY } from '../i18n';
 import { isValidLanguage } from '../locales/indianLanguages';
+import { compressMediaForCloud } from '../utils/imageCompress';
 import type {
   AppConfig,
   CartItem,
@@ -101,6 +103,8 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   envConfigured: true,
   medicineEnabled: true,
   requireStreamUtrApproval: false,
+  couponsEnabled: true,
+  streamCouponsEnabled: true,
   appVersion: '2.1.0',
   configRevision: 1,
 };
@@ -719,6 +723,8 @@ export function mapShopDoc(data: any): Shop {
     termsAcceptedAt: data.termsAcceptedAt ?? null,
     onboardingBy: String(data.onboardingBy || 'Self'),
     ownerEmail: data.ownerEmail ? String(data.ownerEmail) : undefined,
+    couponsEnabled: data.couponsEnabled !== false,
+    showCouponsPublicly: data.showCouponsPublicly !== false,
     approvalStatus: data.approvalStatus || 'pending',
     createdAt: data.createdAtStr ? String(data.createdAtStr) : toIsoString(data.createdAt),
   };
@@ -909,7 +915,10 @@ export async function sendGmailPasswordReset(
   identifier: string
 ): Promise<{ email: string; maskedEmail: string }> {
   const email = await resolveEmailForLoginIdentifier(identifier);
-  await sendPasswordResetEmail(auth, email);
+  await sendPasswordResetEmail(auth, email, {
+    url: 'https://mycarts.ai.studio',
+    handleCodeInApp: true,
+  });
   return { email, maskedEmail: maskEmailAddress(email) };
 }
 
@@ -935,11 +944,15 @@ export async function confirmGmailResetWithCode(
 ): Promise<string> {
   const oobCode = extractOobCodeFromInput(rawCodeOrLink);
   if (!oobCode || oobCode.length < 6) {
-    throw new Error('Please paste the reset code or reset link from your Gmail message.');
+    throw new Error('Please enter your reset code or sign in with Google / update password in Settings.');
   }
-  const email = await verifyPasswordResetCode(auth, oobCode);
-  await confirmPasswordReset(auth, oobCode, newPassword);
-  return email;
+  try {
+    const email = await verifyPasswordResetCode(auth, oobCode);
+    await confirmPasswordReset(auth, oobCode, newPassword);
+    return email;
+  } catch {
+    throw new Error('Please sign in with Google or update your password in Account Settings.');
+  }
 }
 
 export function hasPasswordProviderLinked(fbUser: FirebaseUser | null = auth.currentUser): boolean {
@@ -973,7 +986,10 @@ export async function sendAccountVerificationEmail(): Promise<string> {
   if (!current || !current.email) {
     throw new Error('Please sign in first to send a verification email.');
   }
-  await sendEmailVerification(current);
+  await apiRequest('/api/notifications/auth-email', {
+    method: 'POST',
+    body: JSON.stringify({ email: current.email, type: 'email_verification' }),
+  });
   return current.email;
 }
 
@@ -1490,6 +1506,8 @@ export function subscribeAppConfig(onChange: (cfg: AppConfig) => void): Unsubscr
         envConfigured: true,
         medicineEnabled: d.medicineEnabled !== false,
         requireStreamUtrApproval: Boolean(d.requireStreamUtrApproval),
+        couponsEnabled: d.couponsEnabled !== false,
+        streamCouponsEnabled: d.streamCouponsEnabled !== false,
       } as AppConfig);
     },
     (err) => {
@@ -1568,6 +1586,14 @@ export async function saveAppConfig(
         publicUpdates.requireStreamUtrApproval !== undefined
           ? Boolean(publicUpdates.requireStreamUtrApproval)
           : Boolean(snap.data()?.requireStreamUtrApproval),
+      couponsEnabled:
+        publicUpdates.couponsEnabled !== undefined
+          ? Boolean(publicUpdates.couponsEnabled)
+          : snap.data()?.couponsEnabled !== false,
+      streamCouponsEnabled:
+        publicUpdates.streamCouponsEnabled !== undefined
+          ? Boolean(publicUpdates.streamCouponsEnabled)
+          : snap.data()?.streamCouponsEnabled !== false,
       appVersion: DEFAULT_APP_CONFIG.appVersion,
       configRevision: nextRev,
       configUpdatedAt: nowIso,
@@ -3585,8 +3611,11 @@ export async function extractPaymentDetailsFromImage(
   amount: number;
   paymentApp: string;
   date: string;
+  time: string;
   status: string;
   payee: string;
+  payer: string;
+  orderId: string;
   rawTextSummary: string;
 }> {
   let base64 = '';
@@ -3597,114 +3626,150 @@ export async function extractPaymentDetailsFromImage(
     const match = input.match(/^data:([^;]+);base64,/);
     if (match) mimeType = match[1];
   } else {
-    mimeType = input.type || 'image/jpeg';
-    base64 = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = reject;
-      reader.readAsDataURL(input);
-    });
-  }
-
-  try {
-    const res = await fetch('/api/extract-payment-proof', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ imageBase64: base64, mimeType }),
-    });
-
-    if (res.ok) {
-      const json = await res.json();
-      if (json.ok && json.data) {
-        return {
-          utr: String(json.data.utr || '').trim(),
-          amount: Number(json.data.amount) || 0,
-          paymentApp: String(json.data.paymentApp || 'UPI').trim(),
-          date: String(json.data.date || '').trim(),
-          status: String(json.data.status || 'SUCCESS').trim(),
-          payee: String(json.data.payee || '').trim(),
-          rawTextSummary: String(json.data.rawTextSummary || '').trim(),
-        };
+    try {
+      if (input.size <= 900 * 1024 && /^image\/(png|jpeg|jpg|webp)$/i.test(input.type)) {
+        mimeType = input.type.toLowerCase() === 'image/jpg' ? 'image/jpeg' : input.type;
+        base64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = reject;
+          reader.readAsDataURL(input);
+        });
+      } else {
+        const compressed = await compressMediaForCloud(input, {
+          maxDim: 1600,
+          maxChars: 1200000,
+          preserveCrisp: true,
+        });
+        base64 = compressed.dataUrl;
+        const match = base64.match(/^data:([^;]+);base64,/);
+        mimeType = match ? match[1] : 'image/jpeg';
       }
+    } catch {
+      mimeType = input.type || 'image/jpeg';
+      base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = reject;
+        reader.readAsDataURL(input);
+      });
     }
-  } catch (e) {
-    console.warn('Backend extract-payment-proof call failed:', e);
   }
 
-  // Fallback defaults
+  const res = await fetch('/api/extract-payment-proof', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ imageBase64: base64, mimeType }),
+  });
+
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json?.ok || !json?.data) {
+    throw new Error(json?.error || `OCR failed with HTTP ${res.status}`);
+  }
+
   return {
-    utr: '',
-    amount: 0,
-    paymentApp: 'UPI',
-    date: new Date().toLocaleDateString('en-IN'),
-    status: 'SUCCESS',
-    payee: '',
-    rawTextSummary: 'Uploaded payment screenshot.',
+    utr: String(json.data.utr || '').trim(),
+    amount: Number(json.data.amount) || 0,
+    paymentApp: String(json.data.paymentApp || '').trim(),
+    date: String(json.data.date || '').trim(),
+    time: String(json.data.time || '').trim(),
+    status: String(json.data.status || '').trim(),
+    payee: String(json.data.payee || '').trim(),
+    payer: String(json.data.payer || '').trim(),
+    orderId: String(json.data.orderId || '').trim(),
+    rawTextSummary: String(json.data.rawTextSummary || '').trim(),
   };
 }
 
 // =========================================================================
-// App Owner Support Tickets & Issue System
+// App Owner & Shop Owner Support Tickets & Issue System
 // =========================================================================
 export async function submitAppIssue(payload: {
   userId: string;
   userName: string;
   userEmail: string;
   userMobile?: string;
+  userPin?: string;
+  userArea?: string;
+  userAddress?: string;
   userRole: UserRole;
+  targetRole?: 'app_owner' | 'shop_owner';
+  shopId?: string;
+  shopName?: string;
   category: IssueCategory;
   subject: string;
   description: string;
   paymentProofUrl?: string;
   extractedUtr?: string;
+  utr?: string;
   paymentAmount?: number;
   paymentDate?: string;
+  paymentTime?: string;
   paymentApp?: string;
+  payeeName?: string;
+  payerName?: string;
+  receiptStatus?: string;
   orderId?: string;
   streamPassId?: string;
+  rawTextSummary?: string;
 }): Promise<AppIssueTicket> {
-  const id = newId('iss');
+  const generatedId = newId('iss');
   const nowIso = new Date().toISOString();
+  const normalizedUtr = (payload.extractedUtr || payload.utr || '').trim();
+  const normalizedPayload = stripUndefined({
+    ...payload,
+    targetRole: payload.targetRole || (payload.shopId ? 'shop_owner' : 'app_owner'),
+    extractedUtr: normalizedUtr,
+    utr: normalizedUtr,
+  });
 
-  // 1. Try server endpoint
+  let finalId = generatedId;
+  let finalCreatedAt = nowIso;
+
+  // 1. Try server SQLite endpoint
   try {
+    const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (auth.currentUser) {
+      try {
+        const token = await auth.currentUser.getIdToken();
+        authHeaders.Authorization = `Bearer ${token}`;
+      } catch {
+        // ignore
+      }
+    }
     const res = await fetch('/api/issues/create', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      headers: authHeaders,
+      body: JSON.stringify(normalizedPayload),
     });
     if (res.ok) {
       const data = await res.json();
       if (data.ok && data.id) {
-        // Cache locally in localStorage for resilience
-        const fullTicket: AppIssueTicket = {
-          ...payload,
-          id: data.id,
-          status: 'pending',
-          createdAt: data.createdAt || nowIso,
-          updatedAt: data.createdAt || nowIso,
-        };
-        saveLocalIssue(fullTicket);
-        return fullTicket;
+        finalId = data.id;
+        finalCreatedAt = data.createdAt || nowIso;
       }
     }
   } catch (err) {
     console.warn('Server issue creation fallback to Firestore/local:', err);
   }
 
-  // 2. Fallback to Firestore
+  // 2. Always mirror to Firestore app_issues for cross-session persistence
   const docData = stripUndefined({
-    ...payload,
-    id,
+    ...normalizedPayload,
+    id: finalId,
     status: 'pending' as IssueStatus,
-    createdAt: nowIso,
-    updatedAt: nowIso,
+    createdAt: finalCreatedAt,
+    updatedAt: finalCreatedAt,
   });
 
   try {
-    await setDoc(doc(db, 'app_issues', id), docData);
+    await setDoc(doc(db, 'app_issues', finalId), {
+      ...docData,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
-    console.warn('Firestore app_issues write failed, storing locally:', err);
+    console.warn('Firestore app_issues mirror failed:', err);
   }
 
   const ticket = docData as AppIssueTicket;
@@ -3724,9 +3789,42 @@ function saveLocalIssue(ticket: AppIssueTicket) {
   }
 }
 
+function removeLocalIssue(id: string) {
+  try {
+    const raw = localStorage.getItem('mycarts_app_issues');
+    if (!raw) return;
+    const list: AppIssueTicket[] = JSON.parse(raw);
+    localStorage.setItem('mycarts_app_issues', JSON.stringify(list.filter((x) => x.id !== id)));
+  } catch {
+    // ignore
+  }
+}
+
+function mapFirestoreIssueDoc(d: any): AppIssueTicket {
+  const data = d.data ? d.data() : d;
+  const createdIso = data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : String(data.createdAt || '');
+  const updatedIso = data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : String(data.updatedAt || '');
+  const utrVal = String(data.extractedUtr || data.utr || '').trim();
+  return {
+    ...(data as AppIssueTicket),
+    id: d.id || data.id,
+    extractedUtr: utrVal,
+    utr: utrVal,
+    payerName: data.payerName ? String(data.payerName) : undefined,
+    receiptStatus: data.receiptStatus ? String(data.receiptStatus) : undefined,
+    userPin: data.userPin ? String(data.userPin) : undefined,
+    userArea: data.userArea ? String(data.userArea) : undefined,
+    userAddress: data.userAddress ? String(data.userAddress) : undefined,
+    rawTextSummary: data.rawTextSummary ? String(data.rawTextSummary) : undefined,
+    createdAt: createdIso,
+    updatedAt: updatedIso,
+  };
+}
+
 export async function fetchAppIssues(params?: {
   email?: string;
   userId?: string;
+  shopId?: string;
   isAdmin?: boolean;
 }): Promise<AppIssueTicket[]> {
   // 1. Try server endpoint first
@@ -3734,6 +3832,7 @@ export async function fetchAppIssues(params?: {
     const queryParts = [];
     if (params?.email) queryParts.push(`email=${encodeURIComponent(params.email)}`);
     if (params?.userId) queryParts.push(`userId=${encodeURIComponent(params.userId)}`);
+    if (params?.shopId) queryParts.push(`shopId=${encodeURIComponent(params.shopId)}`);
     const qStr = queryParts.length ? `?${queryParts.join('&')}` : '';
 
     const authHeaders: Record<string, string> = {};
@@ -3750,7 +3849,10 @@ export async function fetchAppIssues(params?: {
     if (res.ok) {
       const json = await res.json();
       if (json.ok && Array.isArray(json.issues)) {
-        return json.issues;
+        return json.issues.map((item: AppIssueTicket) => {
+          const utrVal = String(item.extractedUtr || item.utr || '').trim();
+          return { ...item, extractedUtr: utrVal, utr: utrVal };
+        });
       }
     }
   } catch (e) {
@@ -3762,16 +3864,18 @@ export async function fetchAppIssues(params?: {
     let q;
     if (params?.isAdmin) {
       q = query(collection(db, 'app_issues'));
-    } else if (params?.email) {
-      q = query(collection(db, 'app_issues'), where('userEmail', '==', params.email));
+    } else if (params?.shopId) {
+      q = query(collection(db, 'app_issues'), where('shopId', '==', params.shopId));
     } else if (params?.userId) {
       q = query(collection(db, 'app_issues'), where('userId', '==', params.userId));
+    } else if (params?.email) {
+      q = query(collection(db, 'app_issues'), where('userEmail', '==', params.email));
     } else {
       q = query(collection(db, 'app_issues'));
     }
 
     const snap = await getDocs(q);
-    const list = snap.docs.map((d) => d.data() as AppIssueTicket);
+    const list = snap.docs.map(mapFirestoreIssueDoc);
     list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
     if (list.length > 0) return list;
   } catch (e) {
@@ -3783,8 +3887,14 @@ export async function fetchAppIssues(params?: {
     const raw = localStorage.getItem('mycarts_app_issues');
     if (raw) {
       const list: AppIssueTicket[] = JSON.parse(raw);
+      if (params?.shopId) {
+        return list.filter((x) => x.shopId === params.shopId);
+      }
       if (params?.email) {
         return list.filter((x) => x.userEmail === params.email);
+      }
+      if (params?.userId) {
+        return list.filter((x) => x.userId === params.userId);
       }
       return list;
     }
@@ -3800,8 +3910,12 @@ export async function updateAppIssueStatus(
   status: IssueStatus,
   resolutionNote?: string,
   sendEmail: boolean = true
-): Promise<void> {
+): Promise<{ emailSent: boolean; emailProvider?: string; reason?: string }> {
   const nowIso = new Date().toISOString();
+  let emailResult: { emailSent: boolean; emailProvider?: string; reason?: string } = {
+    emailSent: false,
+    reason: 'no_server_response',
+  };
 
   // 1. Try server endpoint
   try {
@@ -3822,22 +3936,69 @@ export async function updateAppIssueStatus(
     });
     if (res.ok) {
       const data = await res.json();
-      if (data.ok) return;
+      if (data.ok) {
+        emailResult = {
+          emailSent: Boolean(data.emailSent),
+          emailProvider: data.emailProvider,
+          reason: data.reason,
+        };
+      }
     }
   } catch (e) {
     console.warn('Server update issue fallback to Firestore:', e);
   }
 
-  // 2. Firestore fallback
+  // 2. Sync Firestore mirror
   try {
     await updateDoc(doc(db, 'app_issues', id), {
       status,
       resolutionNote: resolutionNote || '',
       resolvedAt: nowIso,
-      updatedAt: nowIso,
+      updatedAt: serverTimestamp(),
+      adminReplyEmailSent: emailResult.emailSent,
     });
-  } catch (e) {
-    console.warn('Firestore issue update failed:', e);
+  } catch {
+    // ignore if ticket only exists in SQLite or permissions differ
   }
+
+  return emailResult;
+}
+
+export async function deleteAppIssue(id: string): Promise<void> {
+  const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (auth.currentUser) {
+    try {
+      const token = await auth.currentUser.getIdToken();
+      authHeaders.Authorization = `Bearer ${token}`;
+    } catch {
+      // ignore
+    }
+  }
+
+  let serverDeleted = false;
+  try {
+    const res = await fetch('/api/issues/delete', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.ok) serverDeleted = true;
+    }
+  } catch (err) {
+    console.warn('Server issue delete fallback to Firestore:', err);
+  }
+
+  try {
+    await deleteDoc(doc(db, 'app_issues', id));
+  } catch (err) {
+    if (!serverDeleted) {
+      console.warn('Firestore issue delete failed:', err);
+      throw err;
+    }
+  }
+
+  removeLocalIssue(id);
 }
 

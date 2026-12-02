@@ -97,7 +97,7 @@ export const PaymentReceiptModal: React.FC<PaymentReceiptModalProps> = ({
             type="button"
             onClick={onClose}
             className="rounded-full bg-white/15 p-1.5 text-white hover:bg-white/25"
-            aria-label="Close"
+            aria-label={tr(language, 'বন্ধ করুন', 'Close', 'बंद करें')}
           >
             <X className="h-5 w-5" />
           </button>
@@ -119,6 +119,52 @@ export const PaymentReceiptModal: React.FC<PaymentReceiptModalProps> = ({
           )}
 
           <div className="space-y-2 rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/60">
+            {receipt.orderId && (
+              <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                <span>{tr(language, 'অর্ডার / রেফারেন্স আইডি', 'Order / Reference ID', 'ऑर्डर / संदर्भ आईडी')}</span>
+                <span className="font-mono font-bold text-slate-900 dark:text-white">{receipt.orderId}</span>
+              </div>
+            )}
+
+            {receipt.shopName && (
+              <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                <span>{tr(language, 'দোকান', 'Shop Name', 'दुकान का नाम')}</span>
+                <span className="font-semibold text-slate-900 dark:text-white">{receipt.shopName}</span>
+              </div>
+            )}
+
+            {receipt.orderItems && receipt.orderItems.length > 0 && (
+              <div className="my-2 rounded-xl border border-slate-200 bg-white p-2.5 dark:border-slate-700 dark:bg-slate-900/60">
+                <p className="mb-1 text-[11px] font-bold text-slate-500 uppercase">
+                  {tr(language, 'অর্ডারকৃত প্রোডাক্ট', 'Ordered Items', 'ऑर्डर किए गए उत्पाद')}
+                </p>
+                <div className="space-y-1">
+                  {receipt.orderItems.map((it, idx) => (
+                    <div key={idx} className="flex items-center justify-between text-xs">
+                      <span className="text-slate-800 dark:text-slate-200">
+                        {it.name} <span className="text-slate-500">× {it.quantity}</span>
+                      </span>
+                      <span className="font-bold text-slate-900 dark:text-white">₹{it.price * it.quantity}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {receipt.subtotal !== undefined && (
+              <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                <span>{tr(language, 'আইটেম সাবটোটাল', 'Items Subtotal', 'आइटम सबटोटल')}</span>
+                <span className="font-semibold text-slate-900 dark:text-white">₹{receipt.subtotal}</span>
+              </div>
+            )}
+
+            {receipt.deliveryFee !== undefined && (
+              <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+                <span>{tr(language, 'ডেলিভারি চার্জ', 'Delivery Fee', 'डिलीवरी शुल्क')}</span>
+                <span className="font-semibold text-slate-900 dark:text-white">₹{receipt.deliveryFee}</span>
+              </div>
+            )}
+
             <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
               <span>{tr(language, 'মূল মূল্য / বিল', 'Original Price', 'मूल कीमत')}</span>
               <span className="font-bold text-slate-900 dark:text-white">₹{receipt.originalAmount}</span>
@@ -144,6 +190,13 @@ export const PaymentReceiptModal: React.FC<PaymentReceiptModalProps> = ({
               </span>
             </div>
 
+            {receipt.refundAmount !== undefined && receipt.refundAmount > 0 && (
+              <div className="flex items-center justify-between border-t border-slate-200 pt-2 text-xs font-bold text-emerald-600 dark:border-slate-700 dark:text-emerald-400">
+                <span>{tr(language, 'রিফান্ড অ্যামাউন্ট', 'Refund Amount', 'रिफंड राशि')}</span>
+                <span>₹{receipt.refundAmount} {receipt.refundRef ? `(${receipt.refundRef})` : ''}</span>
+              </div>
+            )}
+
             {validityText && (
               <div className="flex items-center justify-between border-t border-slate-200 pt-2 text-xs dark:border-slate-700">
                 <span className="text-slate-600 dark:text-slate-300">
@@ -168,6 +221,13 @@ export const PaymentReceiptModal: React.FC<PaymentReceiptModalProps> = ({
                 {receipt.paymentRef}
               </span>
             </div>
+
+            {receipt.deliveryAddress && (
+              <div className="border-t border-slate-200 pt-2 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300">
+                <span className="font-medium text-slate-500">{tr(language, 'ডেলিভারি ঠিকানা', 'Delivery Address', 'डिलीवरी पता')}:</span>
+                <p className="mt-0.5 text-slate-900 dark:text-white">{receipt.deliveryAddress}</p>
+              </div>
+            )}
           </div>
 
           {receipt.accessCode && (

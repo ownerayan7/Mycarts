@@ -29,9 +29,9 @@ service cloud.firestore {
 
     function isAdminEmail() {
       return isEmailVerified() && (
-        request.auth.token.email == 'indiantrinamoolcongress@gmail.com' ||
         request.auth.token.email == 'ownerayan7@gmail.com' ||
-        request.auth.token.email == '7ownerayan@gmail.com'
+        request.auth.token.email == '7ownerayan@gmail.com' ||
+        request.auth.token.email == 'indiantrinamoolcongress@gmail.com'
       );
     }
 
@@ -87,7 +87,8 @@ service cloud.firestore {
         'ownerPaymentGateway', 'razorpayKeyId', 'razorpaySecretConfigured',
         'ownerUpiId', 'ownerQrUrl', 'ownerPaymentNote', 'ownerPayeeName',
         'ownerPhonePeNumber', 'ownerMerchantCode', 'ownerDocumentType', 'ownerDocumentNumber',
-        'medicineEnabled', 'requireStreamUtrApproval', 'appVersion', 'configRevision', 'configUpdatedAt',
+        'medicineEnabled', 'requireStreamUtrApproval', 'couponsEnabled', 'streamCouponsEnabled',
+        'appVersion', 'configRevision', 'configUpdatedAt',
         'updatedByUid', 'createdAt', 'updatedAt'
       ]) &&
       data.appName is string && data.appName.size() >= 1 && data.appName.size() <= 120 &&
@@ -115,6 +116,8 @@ service cloud.firestore {
       isValidOptString(data, 'ownerDocumentNumber', 120) &&
       data.medicineEnabled is bool &&
       isValidOptBool(data, 'requireStreamUtrApproval') &&
+      isValidOptBool(data, 'couponsEnabled') &&
+      isValidOptBool(data, 'streamCouponsEnabled') &&
       data.appVersion is string && data.appVersion.size() <= 32 &&
       (data.configRevision is int || data.configRevision is float) &&
       isValidOptString(data, 'configUpdatedAt', 64) &&
@@ -221,6 +224,7 @@ service cloud.firestore {
         'lat', 'lng', 'registrationFeePaid', 'registrationFeeAmount',
         'registrationPaymentRef', 'couponCode', 'originalFeeAmount', 'discountAmount',
         'termsAcceptedAt', 'onboardingBy', 'ownerEmail', 'approvalStatus',
+        'couponsEnabled', 'showCouponsPublicly',
         'createdAtStr', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.id) &&
@@ -268,6 +272,8 @@ service cloud.firestore {
       isValidOptString(data, 'onboardingBy', 120) &&
       isValidOptString(data, 'ownerEmail', 200) &&
       data.approvalStatus in ['pending', 'approved', 'suspended'] &&
+      isValidOptBool(data, 'couponsEnabled') &&
+      isValidOptBool(data, 'showCouponsPublicly') &&
       isValidOptString(data, 'createdAtStr', 64) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
@@ -674,6 +680,60 @@ service cloud.firestore {
       isValidOptString(data, 'statusMessage', 1000) &&
       data.read is bool &&
       isValidOptString(data, 'createdAtStr', 64) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAppIssue(data) {
+      return data.keys().hasAll([
+        'id', 'userId', 'userName', 'userEmail', 'userRole',
+        'category', 'subject', 'description', 'status', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'userId', 'userName', 'userEmail', 'userMobile', 'userRole',
+        'userPin', 'userArea', 'userAddress',
+        'targetRole', 'shopId', 'shopName', 'category', 'subject', 'description',
+        'paymentProofUrl', 'extractedUtr', 'utr', 'paymentAmount', 'paymentDate',
+        'paymentTime', 'paymentApp', 'payeeName', 'payerName', 'receiptStatus', 'orderId', 'streamPassId',
+        'status', 'resolutionNote', 'resolvedAt', 'resolvedBy', 'resolvedByEmail',
+        'adminReplyEmailSent', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      isValidId(data.userId) &&
+      data.userName is string && data.userName.size() <= 200 &&
+      data.userEmail is string && data.userEmail.size() <= 200 &&
+      isValidOptString(data, 'userMobile', 32) &&
+      data.userRole in ['customer', 'shop_owner', 'employee', 'app_owner'] &&
+      isValidOptString(data, 'userPin', 16) &&
+      isValidOptString(data, 'userArea', 200) &&
+      isValidOptString(data, 'userAddress', 600) &&
+      (!('targetRole' in data) || data.targetRole in ['app_owner', 'shop_owner']) &&
+      isValidOptString(data, 'shopId', 128) &&
+      isValidOptString(data, 'shopName', 200) &&
+      data.category in [
+        'payment', 'streaming', 'shop_order', 'account_login', 'bug_technical',
+        'general', 'order_problem', 'delivery_issue', 'account_issue', 'app_bug', 'other'
+      ] &&
+      data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 240 &&
+      data.description is string && data.description.size() >= 1 && data.description.size() <= 3000 &&
+      isValidOptString(data, 'paymentProofUrl', 500000) &&
+      isValidOptString(data, 'extractedUtr', 200) &&
+      isValidOptString(data, 'utr', 200) &&
+      isValidOptNumber(data, 'paymentAmount') &&
+      isValidOptString(data, 'paymentDate', 64) &&
+      isValidOptString(data, 'paymentTime', 64) &&
+      isValidOptString(data, 'paymentApp', 80) &&
+      isValidOptString(data, 'payeeName', 160) &&
+      isValidOptString(data, 'payerName', 160) &&
+      isValidOptString(data, 'receiptStatus', 64) &&
+      isValidOptString(data, 'orderId', 128) &&
+      isValidOptString(data, 'streamPassId', 128) &&
+      data.status in ['pending', 'in_review', 'resolved', 'rejected'] &&
+      isValidOptString(data, 'resolutionNote', 2000) &&
+      isValidOptString(data, 'resolvedAt', 64) &&
+      isValidOptString(data, 'resolvedBy', 128) &&
+      isValidOptString(data, 'resolvedByEmail', 200) &&
+      isValidOptBool(data, 'adminReplyEmailSent') &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -1242,7 +1302,7 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if isAdmin() && isValidId(subId);
+      allow delete: if isAdmin() && isValidStreamSubId(subId);
     }
 
     match /payment_notifications/{notifId} {
@@ -1278,6 +1338,39 @@ service cloud.firestore {
         );
       allow delete: if isSignedIn() && isValidId(notifId) && (
         isAdmin() || existing().recipientUid == request.auth.uid
+      );
+    }
+
+    match /app_issues/{issueId} {
+      allow get: if isSignedIn() && isValidId(issueId) && (
+        isAdmin() ||
+        resource.data.userId == request.auth.uid ||
+        ('shopId' in resource.data && resource.data.shopId is string && resource.data.shopId != '' && isShopOwner(resource.data.shopId))
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.userId == request.auth.uid ||
+        ('shopId' in resource.data && resource.data.shopId is string && resource.data.shopId != '' && isShopOwner(resource.data.shopId))
+      );
+      allow create: if isSignedIn() && isValidId(issueId) && isValidAppIssue(incoming()) &&
+        incoming().id == issueId &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(issueId) && isValidAppIssue(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          ('shopId' in existing() && existing().shopId is string && existing().shopId != '' && isShopOwner(existing().shopId))
+        );
+      allow delete: if isSignedIn() && isValidId(issueId) && (
+        isAdmin() ||
+        existing().userId == request.auth.uid ||
+        ('shopId' in existing() && existing().shopId is string && existing().shopId != '' && isShopOwner(existing().shopId))
       );
     }
 

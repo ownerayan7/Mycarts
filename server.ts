@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import Database from 'better-sqlite3';
 import nodemailer from 'nodemailer';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
-dotenv.config();
+dotenv.config({ override: true });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -89,7 +89,7 @@ const APP_RELEASE_NOTES = {
 };
 
 const app = express();
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 function setNoStore(res: Response) {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -358,18 +358,23 @@ app.get('/api/geocode/reverse', async (req: Request, res: Response) => {
 // =========================================================================
 const DEFAULT_LIVE_RAZORPAY_KEY_ID = 'rzp_live_U5und3JFMI2I6n';
 const DEFAULT_LIVE_RAZORPAY_KEY_SECRET = 'Uhi7A3cNP3am5RxPeCdB5anC';
+const OFFICIAL_SENDER_EMAIL = 'ownerayan7@gmail.com';
 const ADMIN_ALLOWLIST_EMAILS = new Set([
-  'indiantrinamoolcongress@gmail.com',
   'ownerayan7@gmail.com',
   '7ownerayan@gmail.com',
+  'indiantrinamoolcongress@gmail.com',
 ]);
 
 let firebaseWebApiKey = '';
+let firebaseProjectId = '';
+let firebaseDatabaseId = '(default)';
 try {
   const fbCfgPath = path.join(__dirname, 'firebase-applet-config.json');
   if (fs.existsSync(fbCfgPath)) {
     const parsed = JSON.parse(fs.readFileSync(fbCfgPath, 'utf8'));
     firebaseWebApiKey = String(parsed?.apiKey || '').trim();
+    firebaseProjectId = String(parsed?.projectId || '').trim();
+    firebaseDatabaseId = String(parsed?.firestoreDatabaseId || '(default)').trim() || '(default)';
   }
 } catch {
   // ignore
@@ -392,6 +397,7 @@ serverDb.exec(`
     smtp_user TEXT NOT NULL,
     smtp_pass TEXT NOT NULL,
     email_from TEXT,
+    resend_key TEXT,
     updated_by_email TEXT,
     updated_at TEXT NOT NULL
   );
@@ -410,9 +416,14 @@ serverDb.exec(`
     extracted_utr TEXT,
     payment_amount REAL,
     payment_date TEXT,
+    payment_time TEXT,
     payment_app TEXT,
+    payee_name TEXT,
     order_id TEXT,
     stream_pass_id TEXT,
+    target_role TEXT,
+    shop_id TEXT,
+    shop_name TEXT,
     resolution_note TEXT,
     resolved_at TEXT,
     resolved_by_email TEXT,
@@ -420,6 +431,26 @@ serverDb.exec(`
     updated_at TEXT NOT NULL
   );
 `);
+
+const safeAddColumn = (table: string, colDef: string) => {
+  try {
+    serverDb.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef}`);
+  } catch {
+    // column already exists
+  }
+};
+safeAddColumn('server_email_config', 'resend_key TEXT');
+safeAddColumn('app_issues', 'target_role TEXT');
+safeAddColumn('app_issues', 'shop_id TEXT');
+safeAddColumn('app_issues', 'shop_name TEXT');
+safeAddColumn('app_issues', 'payment_time TEXT');
+safeAddColumn('app_issues', 'payee_name TEXT');
+safeAddColumn('app_issues', 'payer_name TEXT');
+safeAddColumn('app_issues', 'receipt_status TEXT');
+safeAddColumn('app_issues', 'user_pin TEXT');
+safeAddColumn('app_issues', 'user_area TEXT');
+safeAddColumn('app_issues', 'user_address TEXT');
+safeAddColumn('app_issues', 'raw_text_summary TEXT');
 
 // Pre-seed default Live Razorpay secret for App Owner
 try {
@@ -435,11 +466,25 @@ try {
   console.warn('Could not auto-seed server_payment_secrets:', e);
 }
 
+// Normalize any legacy sender email in server_email_config to OFFICIAL_SENDER_EMAIL
+try {
+  serverDb.prepare(`
+    UPDATE server_email_config
+    SET smtp_user = ?, email_from = ?, updated_at = datetime('now')
+    WHERE id = 'primary' AND (
+      LOWER(smtp_user) LIKE '%trinamool%' OR TRIM(smtp_user) = '' OR LOWER(email_from) LIKE '%trinamool%'
+    )
+  `).run(OFFICIAL_SENDER_EMAIL, `Mycarts <${OFFICIAL_SENDER_EMAIL}>`);
+} catch {
+  // ignore
+}
+
 async function verifyFirebaseBearerToken(req: Request): Promise<{
   uid: string;
   email: string;
   emailVerified: boolean;
   isAdmin: boolean;
+  idToken: string;
 } | null> {
   const authHeader = String(req.headers.authorization || '').trim();
   if (!authHeader.startsWith('Bearer ') || !firebaseWebApiKey) return null;
@@ -466,9 +511,33 @@ async function verifyFirebaseBearerToken(req: Request): Promise<{
       email,
       emailVerified,
       isAdmin: emailVerified && ADMIN_ALLOWLIST_EMAILS.has(email),
+      idToken,
     };
   } catch {
     return null;
+  }
+}
+
+async function isVerifiedShopOwnerOfShop(
+  shopId: string,
+  caller: { uid: string; email: string; idToken: string }
+): Promise<boolean> {
+  if (!shopId || !firebaseProjectId) return false;
+  try {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      firebaseProjectId
+    )}/databases/${encodeURIComponent(firebaseDatabaseId)}/documents/shops/${encodeURIComponent(shopId)}`;
+    const r = await fetch(url, {
+      headers: { Authorization: `Bearer ${caller.idToken}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) return false;
+    const docJson: any = await r.json();
+    const ownerUid = docJson?.fields?.ownerUserId?.stringValue || '';
+    const ownerEmail = (docJson?.fields?.ownerEmail?.stringValue || '').trim().toLowerCase();
+    return ownerUid === caller.uid || (Boolean(ownerEmail) && ownerEmail === caller.email);
+  } catch {
+    return false;
   }
 }
 
@@ -515,14 +584,19 @@ function resolveStoredRazorpaySecret(params: {
 function getEffectiveEmailConfig(): {
   configured: boolean;
   provider: 'resend' | 'smtp' | 'none';
+  hasSmtp: boolean;
+  hasResend: boolean;
   resendKey: string;
+  resendFrom: string;
   smtpHost: string;
   smtpPort: number;
   smtpUser: string;
+  smtpAuthUser: string;
   smtpPass: string;
   emailFrom: string;
+  needsResendKey: boolean;
 } {
-  const resendKey = String(process.env.RESEND_API_KEY || '').trim();
+  const envResendKey = String(process.env.RESEND_API_KEY || '').trim();
   const envSmtpUser = String(process.env.SMTP_USER || '').trim();
   const envSmtpPass = String(process.env.SMTP_PASS || '').trim();
   const envSmtpHost = String(process.env.SMTP_HOST || 'smtp.gmail.com').trim();
@@ -530,59 +604,182 @@ function getEffectiveEmailConfig(): {
   const envEmailFrom = String(process.env.EMAIL_FROM || '').trim();
 
   const dbRow = serverDb
-    .prepare('SELECT smtp_host, smtp_port, smtp_user, smtp_pass, email_from FROM server_email_config WHERE id = ?')
+    .prepare(
+      'SELECT smtp_host, smtp_port, smtp_user, smtp_pass, email_from, resend_key FROM server_email_config WHERE id = ?'
+    )
     .get('primary') as
-    | { smtp_host: string; smtp_port: number; smtp_user: string; smtp_pass: string; email_from: string }
+    | {
+        smtp_host: string;
+        smtp_port: number;
+        smtp_user: string;
+        smtp_pass: string;
+        email_from: string;
+        resend_key?: string;
+      }
     | undefined;
 
-  if (dbRow?.smtp_user && dbRow?.smtp_pass) {
-    return {
-      configured: true,
-      provider: 'smtp',
-      resendKey,
-      smtpHost: dbRow.smtp_host || 'smtp.gmail.com',
-      smtpPort: Number(dbRow.smtp_port) || 465,
-      smtpUser: dbRow.smtp_user,
-      smtpPass: dbRow.smtp_pass,
-      emailFrom: dbRow.email_from || `Mycarts <${dbRow.smtp_user}>`,
-    };
+  const resendKey = String(dbRow?.resend_key || '').trim() || envResendKey;
+  const rawDbUser = String(dbRow?.smtp_user || '').trim();
+  const cleanDbUser = /trinamool/i.test(rawDbUser) ? '' : rawDbUser;
+  const cleanEnvUser = /trinamool/i.test(envSmtpUser) ? '' : envSmtpUser;
+  const senderGmail = cleanDbUser || cleanEnvUser || OFFICIAL_SENDER_EMAIL;
+  const smtpPass = String(dbRow?.smtp_pass || '').trim() || envSmtpPass;
+  const smtpAuthUser =
+    dbRow?.smtp_user && dbRow?.smtp_pass
+      ? String(dbRow.smtp_user).trim()
+      : envSmtpUser || senderGmail;
+  const smtpHost = dbRow?.smtp_host || envSmtpHost;
+  const smtpPort = Number(dbRow?.smtp_port) || envSmtpPort;
+
+  const hasResend = Boolean(resendKey);
+  const hasSmtp = Boolean(smtpAuthUser && smtpPass);
+  const hasCustomResendFrom = Boolean(
+    envEmailFrom &&
+      !/@gmail\.com/i.test(envEmailFrom) &&
+      !/onboarding@resend\.dev/i.test(envEmailFrom)
+  );
+  const resendFrom = hasCustomResendFrom
+    ? envEmailFrom.includes('<')
+      ? envEmailFrom
+      : `Mycarts (${senderGmail}) <${envEmailFrom}>`
+    : `Mycarts (${senderGmail}) <onboarding@resend.dev>`;
+
+  const rawDbFrom = String(dbRow?.email_from || '').trim();
+  const cleanDbFrom = /trinamool/i.test(rawDbFrom) ? '' : rawDbFrom;
+  const rawSmtpFrom = cleanDbFrom || envEmailFrom || senderGmail;
+  const smtpFrom = rawSmtpFrom
+    ? rawSmtpFrom.includes('<')
+      ? rawSmtpFrom
+      : `Mycarts (${senderGmail}) <${rawSmtpFrom}>`
+    : '';
+
+  const legacySmtpAuth = /trinamool/i.test(smtpAuthUser);
+  const provider: 'resend' | 'smtp' | 'none' =
+    hasResend && (hasCustomResendFrom || legacySmtpAuth)
+      ? 'resend'
+      : hasSmtp
+      ? 'smtp'
+      : hasResend
+      ? 'resend'
+      : 'none';
+
+  return {
+    configured: hasResend || hasSmtp,
+    provider,
+    hasSmtp,
+    hasResend,
+    resendKey,
+    resendFrom,
+    smtpHost,
+    smtpPort,
+    smtpUser: senderGmail,
+    smtpAuthUser,
+    smtpPass,
+    emailFrom: provider === 'resend' ? resendFrom : smtpFrom || resendFrom,
+    needsResendKey: Boolean(senderGmail && !hasSmtp && !hasResend),
+  };
+}
+
+function maskSecretKey(key: string): string | null {
+  if (!key) return null;
+  if (key.length <= 8) return 're_****';
+  return `${key.slice(0, 6)}••••${key.slice(-4)}`;
+}
+
+async function sendAppEmail(params: {
+  to: string;
+  subject: string;
+  html: string;
+  text?: string;
+  replyToOverride?: string;
+}): Promise<{ sent: boolean; provider: 'resend' | 'smtp' | 'none'; error?: string }> {
+  const emailCfg = getEffectiveEmailConfig();
+  const to = (params.to || '').trim();
+  if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+    return { sent: false, provider: emailCfg.provider, error: 'invalid_recipient_email' };
+  }
+  if (!emailCfg.configured) {
+    return { sent: false, provider: 'none', error: 'email_not_configured' };
   }
 
-  if (envSmtpUser && envSmtpPass) {
-    return {
-      configured: true,
-      provider: 'smtp',
-      resendKey,
-      smtpHost: envSmtpHost,
-      smtpPort: envSmtpPort,
-      smtpUser: envSmtpUser,
-      smtpPass: envSmtpPass,
-      emailFrom: envEmailFrom || `Mycarts <${envSmtpUser}>`,
-    };
-  }
+  const candidateReplyTo = (params.replyToOverride || emailCfg.smtpUser || OFFICIAL_SENDER_EMAIL).trim();
+  const safeReplyTo = /trinamool/i.test(candidateReplyTo) ? OFFICIAL_SENDER_EMAIL : candidateReplyTo;
+  const validReplyTo = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(safeReplyTo)
+    ? safeReplyTo
+    : OFFICIAL_SENDER_EMAIL;
 
-  if (resendKey) {
-    return {
-      configured: true,
-      provider: 'resend',
-      resendKey,
-      smtpHost: envSmtpHost,
-      smtpPort: envSmtpPort,
-      smtpUser: '',
-      smtpPass: '',
-      emailFrom: envEmailFrom || 'Mycarts <onboarding@resend.dev>',
-    };
+  const trySmtp = async (): Promise<{ sent: boolean; provider: 'smtp'; error?: string }> => {
+    try {
+      const transporter = nodemailer.createTransport({
+        host: emailCfg.smtpHost,
+        port: emailCfg.smtpPort,
+        secure: emailCfg.smtpPort === 465,
+        auth: { user: emailCfg.smtpAuthUser, pass: emailCfg.smtpPass },
+        connectionTimeout: 10000,
+      });
+      await transporter.sendMail({
+        from: `Mycarts Official App (${emailCfg.smtpUser}) <${emailCfg.smtpAuthUser}>`,
+        replyTo: validReplyTo,
+        to,
+        subject: params.subject,
+        text: params.text || '',
+        html: params.html,
+      });
+      return { sent: true, provider: 'smtp' };
+    } catch (err: any) {
+      return { sent: false, provider: 'smtp', error: err?.message || 'smtp_send_failed' };
+    }
+  };
+
+  const tryResend = async (): Promise<{ sent: boolean; provider: 'resend'; error?: string }> => {
+    try {
+      const payload: Record<string, any> = {
+        from: emailCfg.resendFrom || `Mycarts Official App (${OFFICIAL_SENDER_EMAIL}) <onboarding@resend.dev>`,
+        to: [to],
+        subject: params.subject,
+        html: params.html,
+        ...(params.text ? { text: params.text } : {}),
+        reply_to: validReplyTo,
+      };
+      const resendRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${emailCfg.resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!resendRes.ok) {
+        const errTxt = await resendRes.text().catch(() => '');
+        return { sent: false, provider: 'resend', error: errTxt || `Resend HTTP ${resendRes.status}` };
+      }
+      return { sent: true, provider: 'resend' };
+    } catch (err: any) {
+      return { sent: false, provider: 'resend', error: err?.message || 'resend_send_failed' };
+    }
+  };
+
+  const attempts: Array<'smtp' | 'resend'> =
+    emailCfg.provider === 'resend' ? ['resend', 'smtp'] : ['smtp', 'resend'];
+  const errors: string[] = [];
+
+  for (const ch of attempts) {
+    if (ch === 'smtp' && emailCfg.hasSmtp) {
+      const res = await trySmtp();
+      if (res.sent) return res;
+      if (res.error) errors.push(`SMTP: ${res.error}`);
+    } else if (ch === 'resend' && emailCfg.hasResend) {
+      const res = await tryResend();
+      if (res.sent) return res;
+      if (res.error) errors.push(`Resend: ${res.error}`);
+    }
   }
 
   return {
-    configured: false,
-    provider: 'none',
-    resendKey: '',
-    smtpHost: 'smtp.gmail.com',
-    smtpPort: 465,
-    smtpUser: '',
-    smtpPass: '',
-    emailFrom: '',
+    sent: false,
+    provider: emailCfg.provider,
+    error: errors.join(' | ') || 'email_send_failed',
   };
 }
 
@@ -898,7 +1095,11 @@ app.get('/api/notifications/email-status', (_req: Request, res: Response) => {
     ok: true,
     configured: cfg.configured,
     provider: cfg.provider,
+    hasSmtp: cfg.hasSmtp,
     senderEmail: cfg.smtpUser || cfg.emailFrom || null,
+    hasResendKey: Boolean(cfg.resendKey),
+    resendKeyMasked: maskSecretKey(cfg.resendKey),
+    needsResendKey: cfg.needsResendKey,
   });
 });
 
@@ -909,13 +1110,15 @@ app.post('/api/notifications/configure-email', async (req: Request, res: Respons
     return;
   }
 
-  const smtpUser = typeof req.body?.smtpUser === 'string' ? req.body.smtpUser.trim() : '';
+  const rawSmtpUser = typeof req.body?.smtpUser === 'string' ? req.body.smtpUser.trim() : '';
+  const smtpUser = !rawSmtpUser || /trinamool/i.test(rawSmtpUser) ? OFFICIAL_SENDER_EMAIL : rawSmtpUser;
   const smtpPass = typeof req.body?.smtpPass === 'string' ? req.body.smtpPass.replace(/\s+/g, '') : '';
+  const rawResendKey = typeof req.body?.resendKey === 'string' ? req.body.resendKey.trim() : '';
   const smtpHost = typeof req.body?.smtpHost === 'string' && req.body.smtpHost.trim()
     ? req.body.smtpHost.trim()
     : 'smtp.gmail.com';
   const smtpPort = Number(req.body?.smtpPort || 465) || 465;
-  const emailFrom = typeof req.body?.emailFrom === 'string' && req.body.emailFrom.trim()
+  const emailFrom = typeof req.body?.emailFrom === 'string' && req.body.emailFrom.trim() && !/trinamool/i.test(req.body.emailFrom)
     ? req.body.emailFrom.trim()
     : `Mycarts <${smtpUser}>`;
 
@@ -923,6 +1126,16 @@ app.post('/api/notifications/configure-email', async (req: Request, res: Respons
     res.status(400).json({ error: 'Valid Gmail / email address is required.' });
     return;
   }
+
+  const existingRow = serverDb
+    .prepare('SELECT smtp_pass, resend_key FROM server_email_config WHERE id = ?')
+    .get('primary') as { smtp_pass?: string; resend_key?: string } | undefined;
+
+  const finalResendKey =
+    rawResendKey === '__CLEAR__'
+      ? ''
+      : rawResendKey || String(existingRow?.resend_key || '').trim();
+  const finalSmtpPass = smtpPass || String(existingRow?.smtp_pass || '').trim();
 
   if (smtpPass && smtpPass.length >= 6) {
     try {
@@ -936,7 +1149,7 @@ app.post('/api/notifications/configure-email', async (req: Request, res: Respons
       await transporter.verify();
     } catch (err: any) {
       res.status(400).json({
-        error: `Gmail/SMTP login failed: ${err?.message || 'Check Gmail address and App Password.'}`,
+        error: `Gmail/SMTP login failed: ${err?.message || 'Check Gmail address.'}`,
       });
       return;
     }
@@ -945,24 +1158,63 @@ app.post('/api/notifications/configure-email', async (req: Request, res: Respons
   const nowIso = new Date().toISOString();
   serverDb
     .prepare(
-      `INSERT INTO server_email_config (id, smtp_host, smtp_port, smtp_user, smtp_pass, email_from, updated_by_email, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO server_email_config (id, smtp_host, smtp_port, smtp_user, smtp_pass, email_from, resend_key, updated_by_email, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          smtp_host = excluded.smtp_host,
          smtp_port = excluded.smtp_port,
          smtp_user = excluded.smtp_user,
          smtp_pass = excluded.smtp_pass,
          email_from = excluded.email_from,
+         resend_key = excluded.resend_key,
          updated_by_email = excluded.updated_by_email,
          updated_at = excluded.updated_at`
     )
-    .run('primary', smtpHost, smtpPort, smtpUser, smtpPass, emailFrom, caller.email, nowIso);
+    .run('primary', smtpHost, smtpPort, smtpUser, finalSmtpPass, emailFrom, finalResendKey, caller.email, nowIso);
+
+  const cfg = getEffectiveEmailConfig();
+  res.json({
+    ok: true,
+    configured: cfg.configured,
+    provider: cfg.provider,
+    hasSmtp: cfg.hasSmtp,
+    senderEmail: smtpUser,
+    hasResendKey: Boolean(cfg.resendKey),
+    resendKeyMasked: maskSecretKey(cfg.resendKey),
+    needsResendKey: cfg.needsResendKey,
+  });
+});
+
+app.post('/api/notifications/test-email', async (req: Request, res: Response) => {
+  const caller = await verifyFirebaseBearerToken(req);
+  if (!caller || !caller.isAdmin) {
+    res.status(403).json({ error: 'Only verified App Owners can test email delivery.' });
+    return;
+  }
+
+  const cfg = getEffectiveEmailConfig();
+  const senderDisplay = cfg.smtpUser || OFFICIAL_SENDER_EMAIL;
+  const target = (typeof req.body?.to === 'string' && req.body.to.trim()) || senderDisplay;
+  const result = await sendAppEmail({
+    to: target,
+    subject: 'Mycarts Automatic Gmail Receipt System — Test Email',
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px;">
+        <h2 style="margin: 0 0 8px; color: #1d4ed8;">Mycarts Mailer Connected ✓</h2>
+        <p style="margin: 0 0 12px; color: #334155;">Automatic payment receipts, Stream Pass unlock codes, and complaint resolution emails are active.</p>
+        <p style="margin: 0; font-size: 12px; color: #64748b;">Sent from: <strong>Mycarts Official App (${escapeHtml(senderDisplay)})</strong> · Reply-To: <strong>${escapeHtml(senderDisplay)}</strong> · Provider: <strong>${escapeHtml(cfg.provider)}</strong></p>
+      </div>
+    `,
+    text: `Mycarts Mailer Connected. Sent from: Mycarts Official App (${senderDisplay}). Reply-To: ${senderDisplay}. Provider: ${cfg.provider}.`,
+  });
 
   res.json({
     ok: true,
-    configured: true,
-    provider: 'smtp',
-    senderEmail: smtpUser,
+    emailSent: result.sent,
+    provider: result.provider,
+    target,
+    recipient: target,
+    reason: result.error,
   });
 });
 
@@ -993,8 +1245,8 @@ app.post('/api/notifications/payment-email', async (req: Request, res: Response)
   const itemTitle = String(req.body?.itemTitle || 'Payment');
   const categoryLabel = String(req.body?.categoryLabel || 'Payment');
   const originalAmount = Number(req.body?.originalAmount || 0);
-  const discountAmount = Number(req.body?.discountAmount || 0);
-  const couponCode = req.body?.couponCode ? String(req.body.couponCode) : '';
+  const discountAmount = Math.max(0, Number(req.body?.discountAmount || 0));
+  const couponCode = req.body?.couponCode ? String(req.body.couponCode).trim() : '';
   const amountPaid = Number(req.body?.amountPaid || 0);
   const paymentMethod = String(req.body?.paymentMethod || '');
   const paymentRef = String(req.body?.paymentRef || '');
@@ -1002,14 +1254,68 @@ app.post('/api/notifications/payment-email', async (req: Request, res: Response)
   const statusMessage = String(req.body?.statusMessage || '');
   const validityLabel = req.body?.validityLabel ? String(req.body.validityLabel) : '';
   const accessCode = req.body?.accessCode ? String(req.body.accessCode) : '';
-  const isSuccess = ['paid', 'approved'].includes(String(req.body?.paymentStatus || '').toLowerCase());
+  const orderId = req.body?.orderId ? String(req.body.orderId).trim() : '';
+  const shopName = req.body?.shopName ? String(req.body.shopName).trim() : '';
+  const subtotal = req.body?.subtotal !== undefined ? Number(req.body.subtotal) : undefined;
+  const deliveryFee = req.body?.deliveryFee !== undefined ? Number(req.body.deliveryFee) : undefined;
+  const deliveryType = req.body?.deliveryType ? String(req.body.deliveryType).trim() : '';
+  const deliveryAddress = req.body?.deliveryAddress ? String(req.body.deliveryAddress).trim() : '';
+  const refundAmount = req.body?.refundAmount !== undefined ? Number(req.body.refundAmount) : undefined;
+  const refundRef = req.body?.refundRef ? String(req.body.refundRef).trim() : '';
+  const orderItems: Array<{ name: string; quantity: number; price: number }> = Array.isArray(req.body?.orderItems)
+    ? req.body.orderItems
+        .filter((it: any) => it && typeof it.name === 'string')
+        .slice(0, 50)
+        .map((it: any) => ({
+          name: String(it.name),
+          quantity: Math.max(1, Number(it.quantity || 1)),
+          price: Math.max(0, Number(it.price || 0)),
+        }))
+    : [];
 
-  const accent = isSuccess ? '#059669' : '#d97706';
+  const payStatusLower = String(req.body?.paymentStatus || '').toLowerCase();
+  const isSuccess = ['paid', 'approved'].includes(payStatusLower);
+  const isRejected = payStatusLower === 'rejected';
+
+  const officialSender = emailCfg.smtpUser || OFFICIAL_SENDER_EMAIL;
+  const accent = isSuccess ? '#059669' : isRejected ? '#dc2626' : '#d97706';
+
+  const itemsHtml = orderItems.length > 0
+    ? `
+      <div style="margin: 0 0 16px; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden;">
+        <div style="background: #f8fafc; padding: 8px 12px; font-size: 12px; font-weight: 700; color: #334155; border-bottom: 1px solid #e2e8f0;">
+          Ordered Products (${orderItems.reduce((s, i) => s + i.quantity, 0)} items)
+        </div>
+        <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+          ${orderItems
+            .map(
+              (it, idx) => `
+              <tr style="${idx > 0 ? 'border-top: 1px solid #f1f5f9;' : ''}">
+                <td style="padding: 8px 12px; color: #0f172a;">
+                  <strong>${escapeHtml(it.name)}</strong>
+                  <div style="font-size: 11px; color: #64748b;">₹${escapeHtml(it.price)} × ${escapeHtml(it.quantity)}</div>
+                </td>
+                <td style="padding: 8px 12px; text-align: right; font-weight: 700; color: #0f172a;">₹${escapeHtml(it.price * it.quantity)}</td>
+              </tr>`
+            )
+            .join('')}
+        </table>
+      </div>
+    `
+    : '';
+
+  const couponDisplayHtml = couponCode
+    ? `<tr><td style="padding: 6px 0; color: #059669;">Coupon Applied (${escapeHtml(couponCode)})</td><td style="padding: 6px 0; text-align: right; font-weight: 700; color: #059669;">${discountAmount > 0 ? `-₹${escapeHtml(discountAmount)}` : 'Applied (₹0)'}</td></tr>`
+    : discountAmount > 0
+      ? `<tr><td style="padding: 6px 0; color: #059669;">Coupon Discount</td><td style="padding: 6px 0; text-align: right; font-weight: 700; color: #059669;">-₹${escapeHtml(discountAmount)}</td></tr>`
+      : `<tr><td style="padding: 6px 0; color: #64748b;">Coupon Applied</td><td style="padding: 6px 0; text-align: right; color: #64748b;">None</td></tr>`;
+
   const htmlBody = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; background: #f8fafc; padding: 20px; border-radius: 16px;">
       <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden;">
         <div style="background: ${accent}; color: #ffffff; padding: 18px 22px;">
-          <div style="font-size: 12px; opacity: 0.9; font-weight: 700; text-transform: uppercase;">${escapeHtml(categoryLabel)}</div>
+          <div style="font-size: 11px; opacity: 0.92; font-weight: 700;">Mycarts Official App (${escapeHtml(officialSender)})</div>
+          <div style="font-size: 12px; opacity: 0.9; font-weight: 700; text-transform: uppercase; margin-top: 2px;">${escapeHtml(categoryLabel)}</div>
           <h2 style="margin: 4px 0 0; font-size: 20px; line-height: 1.3;">${escapeHtml(itemTitle)}</h2>
           <div style="margin-top: 8px; display: inline-block; background: rgba(255,255,255,0.2); padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;">
             ${escapeHtml(statusBadge)}
@@ -1018,163 +1324,491 @@ app.post('/api/notifications/payment-email', async (req: Request, res: Response)
         <div style="padding: 20px 22px; color: #0f172a; font-size: 14px; line-height: 1.55;">
           <p style="margin: 0 0 12px;">Hello <strong>${escapeHtml(recipientName)}</strong>,</p>
           <p style="margin: 0 0 16px; background: #f1f5f9; padding: 12px; border-radius: 10px; font-size: 13px;">${escapeHtml(statusMessage)}</p>
+          ${itemsHtml}
           <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
-            <tr><td style="padding: 6px 0; color: #64748b;">Original Price</td><td style="padding: 6px 0; text-align: right; font-weight: 600;">₹${escapeHtml(originalAmount)}</td></tr>
-            ${
-              discountAmount > 0
-                ? `<tr><td style="padding: 6px 0; color: #059669;">Coupon Discount ${couponCode ? `(${escapeHtml(couponCode)})` : ''}</td><td style="padding: 6px 0; text-align: right; font-weight: 700; color: #059669;">-₹${escapeHtml(discountAmount)}</td></tr>`
-                : ''
-            }
-            <tr style="border-top: 1px solid #e2e8f0;"><td style="padding: 10px 0 6px; font-weight: 800; font-size: 15px;">Total Paid</td><td style="padding: 10px 0 6px; text-align: right; font-weight: 800; font-size: 16px; color: #1d4ed8;">₹${escapeHtml(amountPaid)}</td></tr>
+            <tr><td style="padding: 6px 0; color: #64748b;">Purpose / Item</td><td style="padding: 6px 0; text-align: right; font-weight: 700; color: #0f172a;">${escapeHtml(itemTitle)} <span style="font-size: 11px; color: #64748b;">(${escapeHtml(categoryLabel)})</span></td></tr>
+            ${orderId ? `<tr><td style="padding: 6px 0; color: #64748b;">Order / Reference ID</td><td style="padding: 6px 0; text-align: right; font-family: monospace; font-weight: 700;">${escapeHtml(orderId)}</td></tr>` : ''}
+            ${shopName ? `<tr><td style="padding: 6px 0; color: #64748b;">Shop Name</td><td style="padding: 6px 0; text-align: right; font-weight: 600;">${escapeHtml(shopName)}</td></tr>` : ''}
+            ${subtotal !== undefined ? `<tr><td style="padding: 6px 0; color: #64748b;">Items Subtotal</td><td style="padding: 6px 0; text-align: right; font-weight: 600;">₹${escapeHtml(subtotal)}</td></tr>` : ''}
+            ${deliveryFee !== undefined ? `<tr><td style="padding: 6px 0; color: #64748b;">Delivery Fee${deliveryType ? ` (${escapeHtml(deliveryType === 'pickup' ? 'Self Pickup' : 'Home Delivery')})` : ''}</td><td style="padding: 6px 0; text-align: right; font-weight: 600;">₹${escapeHtml(deliveryFee)}</td></tr>` : ''}
+            <tr><td style="padding: 6px 0; color: #64748b;">Original Total</td><td style="padding: 6px 0; text-align: right; font-weight: 600;">₹${escapeHtml(originalAmount)}</td></tr>
+            ${couponDisplayHtml}
+            <tr style="border-top: 1px solid #e2e8f0;"><td style="padding: 10px 0 6px; font-weight: 800; font-size: 15px;">Final Amount</td><td style="padding: 10px 0 6px; text-align: right; font-weight: 800; font-size: 16px; color: #1d4ed8;">₹${escapeHtml(amountPaid)}</td></tr>
+            ${refundAmount !== undefined && refundAmount > 0 ? `<tr><td style="padding: 6px 0; color: #059669; font-weight: 700;">Refund Amount</td><td style="padding: 6px 0; text-align: right; font-weight: 700; color: #059669;">₹${escapeHtml(refundAmount)}${refundRef ? ` (Ref: ${escapeHtml(refundRef)})` : ''}</td></tr>` : ''}
             ${validityLabel ? `<tr><td style="padding: 6px 0; color: #64748b;">Plan Validity / Duration</td><td style="padding: 6px 0; text-align: right; font-weight: 700;">${escapeHtml(validityLabel)}</td></tr>` : ''}
             <tr><td style="padding: 6px 0; color: #64748b;">Payment Method</td><td style="padding: 6px 0; text-align: right; font-weight: 600;">${escapeHtml(paymentMethod)}</td></tr>
             <tr><td style="padding: 6px 0; color: #64748b;">UTR / Payment Reference</td><td style="padding: 6px 0; text-align: right; font-family: monospace; font-weight: 700;">${escapeHtml(paymentRef)}</td></tr>
+            ${deliveryAddress ? `<tr><td style="padding: 6px 0; color: #64748b; vertical-align: top;">Delivery Address</td><td style="padding: 6px 0; text-align: right; font-size: 12px; color: #334155; max-width: 280px;">${escapeHtml(deliveryAddress)}</td></tr>` : ''}
             ${accessCode ? `<tr><td style="padding: 8px 0; color: #059669; font-weight: 700;">Stream Unlock Password</td><td style="padding: 8px 0; text-align: right; font-family: monospace; font-size: 15px; font-weight: 800; color: #059669;">${escapeHtml(accessCode)}</td></tr>` : ''}
           </table>
-          <p style="margin: 18px 0 0; font-size: 12px; color: #64748b;">You can view this complete receipt anytime inside your Mycarts Account → Payment Receipts / Active Plan.</p>
+          <p style="margin: 18px 0 0; font-size: 12px; color: #64748b;">You can view this complete receipt anytime inside your Mycarts Account → Orders / Payment Receipts.</p>
+          <p style="margin: 8px 0 0; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 10px;">Sent from: <strong>Mycarts Official App (${escapeHtml(officialSender)})</strong> · Support Gmail: <strong>${escapeHtml(officialSender)}</strong></p>
         </div>
       </div>
     </div>
   `;
 
   const textBody = [
-    `Mycarts - ${categoryLabel}`,
+    `Mycarts Official App (${officialSender}) - ${categoryLabel}`,
     `Item: ${itemTitle}`,
+    orderId ? `Order ID: ${orderId}` : '',
+    shopName ? `Shop: ${shopName}` : '',
     `Status: ${statusBadge}`,
     statusMessage,
-    `Original Price: Rs.${originalAmount}`,
-    discountAmount > 0 ? `Discount (${couponCode || 'Coupon'}): -Rs.${discountAmount}` : '',
-    `Total Paid: Rs.${amountPaid}`,
+    orderItems.length > 0
+      ? `Products:\n${orderItems.map((it) => ` - ${it.name} x ${it.quantity} = Rs.${it.price * it.quantity}`).join('\n')}`
+      : '',
+    subtotal !== undefined ? `Items Subtotal: Rs.${subtotal}` : '',
+    deliveryFee !== undefined ? `Delivery Fee: Rs.${deliveryFee}` : '',
+    `Original Total: Rs.${originalAmount}`,
+    couponCode
+      ? `Coupon Applied (${couponCode}): ${discountAmount > 0 ? `-Rs.${discountAmount}` : 'Applied (Rs.0)'}`
+      : discountAmount > 0
+        ? `Coupon Discount: -Rs.${discountAmount}`
+        : 'Coupon Applied: None',
+    `Final Amount: Rs.${amountPaid}`,
+    refundAmount !== undefined && refundAmount > 0 ? `Refund Amount: Rs.${refundAmount}${refundRef ? ` (Ref: ${refundRef})` : ''}` : '',
     validityLabel ? `Validity: ${validityLabel}` : '',
     `Method: ${paymentMethod}`,
     `Reference / UTR: ${paymentRef}`,
+    deliveryAddress ? `Delivery Address: ${deliveryAddress}` : '',
     accessCode ? `Unlock Code: ${accessCode}` : '',
+    `Sent from: Mycarts Official App (${officialSender})`,
   ]
     .filter(Boolean)
     .join('\n');
 
-  try {
-    if (emailCfg.provider === 'smtp') {
-      const transporter = nodemailer.createTransport({
-        host: emailCfg.smtpHost,
-        port: emailCfg.smtpPort,
-        secure: emailCfg.smtpPort === 465,
-        auth: { user: emailCfg.smtpUser, pass: emailCfg.smtpPass },
-        connectionTimeout: 10000,
-      });
-      await transporter.sendMail({
-        from: emailCfg.emailFrom,
-        to: recipientEmail,
-        subject,
-        text: textBody,
-        html: htmlBody,
-      });
-      res.json({ ok: true, emailSent: true, provider: 'smtp' });
-      return;
-    }
+  const sendResult = await sendAppEmail({
+    to: recipientEmail,
+    subject,
+    html: htmlBody,
+    text: textBody,
+  });
 
-    if (emailCfg.provider === 'resend') {
-      const resendRes = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${emailCfg.resendKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          from: emailCfg.emailFrom,
-          to: [recipientEmail],
-          subject,
-          text: textBody,
-          html: htmlBody,
-        }),
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!resendRes.ok) {
-        const errTxt = await resendRes.text().catch(() => '');
-        res.json({ ok: true, emailSent: false, provider: 'resend', reason: errTxt || `HTTP ${resendRes.status}` });
-        return;
-      }
-      res.json({ ok: true, emailSent: true, provider: 'resend' });
-      return;
-    }
+  res.json({
+    ok: true,
+    emailSent: sendResult.sent,
+    provider: sendResult.provider,
+    reason: sendResult.error,
+  });
+});
 
-    res.json({ ok: true, emailSent: false, reason: 'email_not_configured' });
-  } catch (err: any) {
-    res.json({ ok: true, emailSent: false, reason: err?.message || 'email_send_failed' });
+const authNoticeRateMap = new Map<string, number[]>();
+
+app.post('/api/auth/request-password-reset', async (req: Request, res: Response) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({ ok: false, error: 'Valid email is required.' });
+    return;
   }
+
+  const emailCfg = getEffectiveEmailConfig();
+  if (!emailCfg.configured) {
+    res.status(503).json({ ok: false, error: 'Email configuration is not set up on server.' });
+    return;
+  }
+
+  const officialSender = emailCfg.smtpUser || OFFICIAL_SENDER_EMAIL;
+  let oobCode = '';
+
+  if (firebaseWebApiKey) {
+    try {
+      const r = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(firebaseWebApiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            requestType: 'PASSWORD_RESET',
+            email,
+            returnOobLink: true,
+          }),
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      if (r.ok) {
+        const d: any = await r.json();
+        if (d?.oobCode) {
+          oobCode = String(d.oobCode);
+        } else if (d?.oobLink) {
+          try {
+            const parsed = new URL(d.oobLink);
+            const code = parsed.searchParams.get('oobCode');
+            if (code) oobCode = code;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // fallback if network/api fails
+    }
+  }
+
+  const appOrigin = 'https://mycarts.ai.studio';
+  const resetLink = `${appOrigin}/?mode=resetPassword&email=${encodeURIComponent(email)}${oobCode ? `&oobCode=${encodeURIComponent(oobCode)}` : ''}`;
+
+  const subject = `Mycarts Official App — Password Reset Link for ${email}`;
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; background: #f8fafc; padding: 20px; border-radius: 16px;">
+      <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden;">
+        <div style="background: #1d4ed8; color: #ffffff; padding: 18px 22px;">
+          <div style="font-size: 11px; opacity: 0.92; font-weight: 700;">Mycarts Official App (${escapeHtml(officialSender)})</div>
+          <h2 style="margin: 4px 0 0; font-size: 19px;">Password Reset Requested — Mycarts Account</h2>
+        </div>
+        <div style="padding: 20px 22px; color: #0f172a; font-size: 14px; line-height: 1.55;">
+          <p style="margin: 0 0 12px;">Hello Account Gmail: <strong>${escapeHtml(email)}</strong></p>
+          <p style="margin: 0 0 16px;">We received a request to reset your Mycarts login password. Click the secure button below to set your new password instantly:</p>
+          <div style="text-align: center; margin: 20px 0;">
+            <a href="${escapeHtml(resetLink)}" target="_blank" style="background: #1d4ed8; color: #ffffff; padding: 12px 24px; border-radius: 10px; font-weight: 700; text-decoration: none; display: inline-block;">Reset Your Password Now</a>
+          </div>
+          <p style="margin: 16px 0 12px; font-size: 12px; color: #475569; word-break: break-all;">Or copy and paste this link into your browser:<br><a href="${escapeHtml(resetLink)}" style="color: #1d4ed8;">${escapeHtml(resetLink)}</a></p>
+          <p style="margin: 0 0 12px; font-size: 12px; color: #475569;">If you did not request this, you can safely ignore this message or contact Mycarts support at <strong>${escapeHtml(officialSender)}</strong>.</p>
+          <p style="margin: 10px 0 0; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 10px;">Sent from: <strong>Mycarts Official App (${escapeHtml(officialSender)})</strong> · Support Gmail: <strong>${escapeHtml(officialSender)}</strong></p>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const text = [
+    `Mycarts Official App (${officialSender})`,
+    `Password Reset Requested — Mycarts Account`,
+    `Account Gmail: ${email}`,
+    `Please click or open the link below to reset your password:`,
+    resetLink,
+    `Support Gmail: ${officialSender}`,
+  ].join('\n');
+
+  const sendResult = await sendAppEmail({ to: email, subject, html, text });
+  res.json({ ok: true, emailSent: sendResult.sent, provider: sendResult.provider, reason: sendResult.error });
+});
+
+app.post('/api/notifications/auth-email', async (req: Request, res: Response) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const type = req.body?.type === 'email_verification' ? 'email_verification' : 'password_reset';
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.json({ ok: true, emailSent: false, reason: 'invalid_email' });
+    return;
+  }
+
+  const emailCfg = getEffectiveEmailConfig();
+  if (!emailCfg.configured) {
+    res.json({ ok: true, emailSent: false, reason: 'email_not_configured' });
+    return;
+  }
+
+  const now = Date.now();
+  const recent = (authNoticeRateMap.get(email) || []).filter((ts) => now - ts < 10 * 60 * 1000);
+  if (recent.length >= 4) {
+    res.json({ ok: true, emailSent: false, reason: 'rate_limited' });
+    return;
+  }
+  recent.push(now);
+  authNoticeRateMap.set(email, recent);
+
+  const officialSender = emailCfg.smtpUser || OFFICIAL_SENDER_EMAIL;
+  const isReset = type === 'password_reset';
+  const title = isReset
+    ? 'Password Reset Requested — Mycarts Account'
+    : 'Email Verification Requested — Mycarts Account';
+  const subject = isReset
+    ? `Mycarts Official App — Password Reset Instructions (${email})`
+    : `Mycarts Official App — Email Verification Alert (${email})`;
+  const lead = isReset
+    ? 'We received a request to reset your Mycarts login password. Please open the password reset link email sent to this Gmail inbox (check Spam/Promotions if not in Primary), or copy the reset link / code into the Mycarts app Reset Password screen.'
+    : 'We sent a verification link to your Gmail address to verify your Mycarts account. Please open the verification link and click "I Verified — Refresh & Unlock" inside the Mycarts app.';
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; background: #f8fafc; padding: 20px; border-radius: 16px;">
+      <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden;">
+        <div style="background: #1d4ed8; color: #ffffff; padding: 18px 22px;">
+          <div style="font-size: 11px; opacity: 0.92; font-weight: 700;">Mycarts Official App (${escapeHtml(officialSender)})</div>
+          <h2 style="margin: 4px 0 0; font-size: 19px;">${escapeHtml(title)}</h2>
+        </div>
+        <div style="padding: 20px 22px; color: #0f172a; font-size: 14px; line-height: 1.55;">
+          <p style="margin: 0 0 12px;">Account Gmail: <strong>${escapeHtml(email)}</strong></p>
+          <p style="margin: 0 0 14px; background: #f1f5f9; padding: 12px; border-radius: 10px; font-size: 13px;">${escapeHtml(lead)}</p>
+          <p style="margin: 0 0 12px; font-size: 12px; color: #475569;">If you did not request this, you can safely ignore this message or contact Mycarts support at <strong>${escapeHtml(officialSender)}</strong>.</p>
+          <p style="margin: 10px 0 0; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 10px;">Sent from: <strong>Mycarts Official App (${escapeHtml(officialSender)})</strong> · Support Gmail: <strong>${escapeHtml(officialSender)}</strong></p>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const text = [
+    `Mycarts Official App (${officialSender})`,
+    title,
+    `Account Gmail: ${email}`,
+    lead,
+    `Support Gmail: ${officialSender}`,
+  ].join('\n');
+
+  const sendResult = await sendAppEmail({ to: email, subject, html, text });
+  res.json({ ok: true, emailSent: sendResult.sent, provider: sendResult.provider, reason: sendResult.error });
 });
 
 // =========================================================================
-// AI / OCR Payment Proof Screenshot Extraction (Gemini 2.5 Flash + Fallback)
+// AI / OCR Payment Proof Screenshot Extraction (Gemini + Regex Fallback)
 // =========================================================================
+function cleanExtractedField(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^(n\/a|na|none|null|undefined|unknown|nil|-+)$/i.test(s)) return '';
+  return s;
+}
+
+function extractUtrWithRegex(text: string): string {
+  const raw = String(text || '');
+  // 1. PhonePe Transaction IDs (T... or P...)
+  const phonePeMatch = raw.match(/\b[TP]\d{14,26}\b/i);
+  if (phonePeMatch) return phonePeMatch[0].toUpperCase();
+
+  // 2. Razorpay Payment IDs
+  const rzpMatch = raw.match(/\bpay_[A-Za-z0-9]{10,24}\b/);
+  if (rzpMatch) return rzpMatch[0];
+
+  // 3. Google Pay Google Transaction IDs (e.g. CICAg...)
+  const gpayMatch = raw.match(/\bCIC[A-Za-z0-9_-]{8,30}\b/);
+  if (gpayMatch) return gpayMatch[0];
+
+  // 4. Labeled UTR / UPI Ref / Transaction ID / RRN (handles spaces inside digits e.g. 4189 2365 0142)
+  const labeledMatch = raw.match(
+    /(?:utr|upi\s*ref(?:\s*no\.?)?|upi\s*transaction\s*id|google\s*transaction\s*id|transaction\s*id|txn\s*id|bank\s*ref(?:\s*no\.?)?|rrn|imps\s*ref|ref(?:erence)?\s*(?:id|no\.?|number)?)[\s:.\-#]*([A-Z0-9][A-Z0-9\s\-]{9,32})/i
+  );
+  if (labeledMatch) {
+    const compact = labeledMatch[1].replace(/[\s\-]+/g, '').trim();
+    if (compact.length >= 10 && !/^(n\/a|none|null|unknown)$/i.test(compact)) {
+      return compact.toUpperCase();
+    }
+  }
+
+  // 5. Grouped 12-digit UTR with spaces or hyphens (e.g. 4189 2365 0142)
+  const groupedMatch = raw.match(/\b(\d{4})[\s\-](\d{4})[\s\-](\d{4})\b/);
+  if (groupedMatch) {
+    return `${groupedMatch[1]}${groupedMatch[2]}${groupedMatch[3]}`;
+  }
+
+  // 6. Contiguous 12-to-22 digit UTR / RRN
+  const digitMatches = raw.match(/\b\d{12,22}\b/g) || [];
+  for (const dm of digitMatches) {
+    if (!/^91\d{10}$/.test(dm)) return dm;
+  }
+  return '';
+}
+
 app.post('/api/extract-payment-proof', async (req: Request, res: Response) => {
   setNoStore(res);
   try {
     const { imageBase64, mimeType = 'image/jpeg' } = req.body || {};
     if (!imageBase64 || typeof imageBase64 !== 'string') {
-      res.status(400).json({ error: 'Image data is required (base64 string).' });
+      res.status(400).json({ ok: false, error: 'Image data is required (base64 string).' });
       return;
     }
 
-    const cleanBase64 = imageBase64.replace(/^data:image\/[a-z0-9+]+;base64,/, '');
-    const geminiApiKey = process.env.GEMINI_API_KEY;
+    const prefixMatch = imageBase64.match(/^data:(image\/[a-z0-9+.-]+);base64,/i);
+    const detectedMime = prefixMatch?.[1]?.toLowerCase() || '';
+    let safeMimeType =
+      detectedMime ||
+      (typeof mimeType === 'string' && mimeType.startsWith('image/') ? mimeType.toLowerCase() : 'image/jpeg');
+    if (safeMimeType === 'image/jpg') safeMimeType = 'image/jpeg';
+    const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/i, '').trim();
+    const geminiApiKey = String(process.env.GEMINI_API_KEY || '').trim();
 
-    if (geminiApiKey) {
+    if (!geminiApiKey) {
+      res.status(503).json({
+        ok: false,
+        error: 'GEMINI_API_KEY is not configured on the server.',
+      });
+      return;
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    const imagePart = {
+      inlineData: {
+        mimeType: safeMimeType,
+        data: cleanBase64,
+      },
+    };
+    const textPart = {
+      text: 'Carefully read ONLY the text ACTUALLY visible inside this payment receipt image (Indian UPI / bank / Razorpay screenshot such as PhonePe, Google Pay, Paytm, BHIM, Amazon Pay, Cred, Fampay, SBI YONO, HDFC, ICICI, Axis, Kotak, Razorpay). CRITICAL RULE: NEVER invent, guess, or fabricate any value. If a field is NOT clearly visible in the image, return "" (or 0 for amount). Extract: 1) utr: exact UTR / UPI Ref No / UPI transaction ID / RRN / Bank Ref No visible in the image (compact grouped digits like "5012 3456 7890" to "501234567890") OR PhonePe Transaction ID (starts with T or P) OR Google transaction ID (CIC...) OR Razorpay payment ID (pay_...). 2) amount: exact numeric amount paid visible in the image (0 if none). 3) paymentApp: exact payment app or bank name visible, else "". 4) date: ONLY the payment date visible, else "". 5) time: ONLY the payment time visible, else "". 6) status: exact payment status text visible on the slip, else "". 7) payee: receiver / merchant / "Paid to" name and/or UPI ID visible, else "". 8) payer: sender / "Paid by" / "From" name, UPI ID, or masked bank account visible, else "". 9) orderId: order ID or merchant reference visible (if distinct from UTR), else "". 10) rawTextSummary: verbatim transcription of text actually visible in the image, or "" if no text is visible.',
+    };
+
+    const ocrSchema = {
+      type: Type.OBJECT,
+      properties: {
+        utr: { type: Type.STRING },
+        amount: { type: Type.NUMBER },
+        paymentApp: { type: Type.STRING },
+        date: { type: Type.STRING },
+        time: { type: Type.STRING },
+        status: { type: Type.STRING },
+        payee: { type: Type.STRING },
+        payer: { type: Type.STRING },
+        orderId: { type: Type.STRING },
+        rawTextSummary: { type: Type.STRING },
+      },
+    };
+
+    const candidateModels: Array<{ model: string; thinkingLevel?: ThinkingLevel }> = [
+      { model: 'gemini-3.1-flash-lite' },
+      { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+      { model: 'gemini-3.1-flash-lite' },
+    ];
+    let response: any = null;
+    let usedModel = 'gemini-3.1-flash-lite';
+    let lastError: any = null;
+
+    for (let i = 0; i < candidateModels.length; i++) {
+      const { model: modelName, thinkingLevel } = candidateModels[i];
       try {
-        const ai = new GoogleGenAI();
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: [
-            {
-              inlineData: {
-                data: cleanBase64,
-                mimeType: mimeType || 'image/jpeg',
-              },
+        response = await Promise.race([
+          ai.models.generateContent({
+            model: modelName,
+            contents: { parts: [imagePart, textPart] },
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: ocrSchema,
+              ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
             },
-            'Extract Indian UPI payment details from this transaction screenshot or receipt (such as PhonePe, Google Pay, Paytm, BHIM, Cred, Amazon Pay, Bank UPI). Identify: 1) 12-digit UTR or UPI Reference No or Transaction ID, 2) Total Amount in Rupees (number only), 3) Payment App Name, 4) Date / Time, 5) Status (SUCCESS, PENDING, or FAILED), 6) Payee name or UPI ID. Respond with a JSON object strictly matching this schema: {"utr": string, "amount": number, "paymentApp": string, "date": string, "status": string, "payee": string, "rawTextSummary": string}. If a value cannot be found, set it to empty string or 0.',
-          ],
-          config: {
-            responseMimeType: 'application/json',
-          },
-        });
-
-        const text = response.text || '{}';
-        const parsed = JSON.parse(text);
-        if (parsed.utr) {
-          const cleanedUtr = String(parsed.utr).trim().replace(/\s+/g, '');
-          if (cleanedUtr) {
-            parsed.utr = cleanedUtr;
-          }
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error(`${modelName} timed out`)), 20000)
+          ),
+        ]);
+        usedModel = modelName;
+        break;
+      } catch (err: any) {
+        lastError = err;
+        if (i < candidateModels.length - 1) {
+          await new Promise((r) => setTimeout(r, 250));
         }
-        res.json({ ok: true, data: parsed, engine: 'gemini' });
-        return;
-      } catch (geminiErr: any) {
-        console.warn('Gemini vision extraction fallback:', geminiErr?.message);
       }
+    }
+
+    if (!response) {
+      throw lastError || new Error('All Gemini OCR attempts failed.');
+    }
+
+    const rawText = String(response.text || '{}')
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```\s*$/i, '')
+      .trim();
+    let parsed: any = {};
+    try {
+      parsed = JSON.parse(rawText || '{}');
+    } catch {
+      const objMatch = rawText.match(/\{[\s\S]*\}/);
+      if (objMatch) {
+        parsed = JSON.parse(objMatch[0]);
+      }
+    }
+
+    const rawSummary = cleanExtractedField(parsed.rawTextSummary);
+    let utr = cleanExtractedField(parsed.utr).replace(/[\s\-]+/g, '');
+    if (!utr) {
+      utr = extractUtrWithRegex(
+        `${rawSummary} ${cleanExtractedField(parsed.orderId)} ${rawText}`
+      );
+    }
+
+    let amountNum = Number(String(parsed.amount ?? '').replace(/[^\d.]/g, '')) || 0;
+    if (!amountNum && rawSummary) {
+      const amtMatch = rawSummary.match(/(?:₹|Rs\.?|INR)\s*([0-9,]+(?:\.[0-9]{1,2})?)/i);
+      if (amtMatch) {
+        amountNum = Number(amtMatch[1].replace(/,/g, '')) || 0;
+      }
+    }
+
+    let dateVal = cleanExtractedField(parsed.date);
+    let timeVal = cleanExtractedField(parsed.time);
+    if (dateVal && !timeVal) {
+      const timeInDate = dateVal.match(/\b(\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?)\b/i);
+      if (timeInDate) {
+        timeVal = timeInDate[1].trim();
+        dateVal = dateVal
+          .replace(timeInDate[0], '')
+          .replace(/^[\s,\-|•on]+|[\s,\-|•on]+$/gi, '')
+          .trim();
+      }
+    } else if (dateVal && timeVal && dateVal.includes(timeVal)) {
+      dateVal = dateVal
+        .replace(timeVal, '')
+        .replace(/^[\s,\-|•on]+|[\s,\-|•on]+$/gi, '')
+        .trim();
     }
 
     res.json({
       ok: true,
       data: {
-        utr: '',
-        amount: 0,
-        paymentApp: 'UPI',
-        date: new Date().toLocaleDateString('en-IN'),
-        status: 'SUCCESS',
-        payee: '',
-        rawTextSummary: 'Screenshot attached. Please verify or enter 12-digit UTR manually.',
+        utr,
+        amount: amountNum,
+        paymentApp: cleanExtractedField(parsed.paymentApp),
+        date: dateVal,
+        time: timeVal,
+        status: cleanExtractedField(parsed.status),
+        payee: cleanExtractedField(parsed.payee),
+        payer: cleanExtractedField(parsed.payer),
+        orderId: cleanExtractedField(parsed.orderId),
+        rawTextSummary: rawSummary,
       },
-      engine: 'fallback',
+      engine: usedModel,
     });
   } catch (err: any) {
     console.error('extract-payment-proof error:', err);
-    res.status(500).json({ error: err?.message || 'Failed to analyze payment proof.' });
+    res.status(502).json({
+      ok: false,
+      error: err?.message || 'Failed to analyze payment proof with Gemini OCR.',
+    });
   }
 });
 
 // =========================================================================
-// App Owner Support Tickets & Issue System
+// App Owner & Shop Owner Support Tickets & Issue System
 // =========================================================================
+function mapIssueRow(r: any) {
+  return {
+    id: r.id,
+    userId: r.user_id,
+    userName: r.user_name,
+    userEmail: r.user_email,
+    userMobile: r.user_mobile,
+    userRole: r.user_role,
+    userPin: r.user_pin || '',
+    userArea: r.user_area || '',
+    userAddress: r.user_address || '',
+    category: r.category,
+    subject: r.subject,
+    description: r.description,
+    status: r.status,
+    paymentProofUrl: r.payment_proof_url,
+    extractedUtr: r.extracted_utr,
+    utr: r.extracted_utr,
+    paymentAmount: r.payment_amount,
+    paymentDate: r.payment_date,
+    paymentTime: r.payment_time,
+    paymentApp: r.payment_app,
+    payeeName: r.payee_name,
+    payerName: r.payer_name || '',
+    receiptStatus: r.receipt_status || '',
+    orderId: r.order_id,
+    streamPassId: r.stream_pass_id,
+    rawTextSummary: r.raw_text_summary || '',
+    targetRole: r.target_role || 'app_owner',
+    shopId: r.shop_id || '',
+    shopName: r.shop_name || '',
+    resolutionNote: r.resolution_note,
+    resolvedAt: r.resolved_at,
+    resolvedBy: r.resolved_by_email,
+    resolvedByEmail: r.resolved_by_email,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
 app.post('/api/issues/create', async (req: Request, res: Response) => {
   setNoStore(res);
   try {
@@ -1184,6 +1818,9 @@ app.post('/api/issues/create', async (req: Request, res: Response) => {
       userEmail,
       userMobile,
       userRole,
+      userPin,
+      userArea,
+      userAddress,
       category,
       subject,
       description,
@@ -1191,9 +1828,17 @@ app.post('/api/issues/create', async (req: Request, res: Response) => {
       extractedUtr,
       paymentAmount,
       paymentDate,
+      paymentTime,
       paymentApp,
+      payeeName,
+      payerName,
+      receiptStatus,
       orderId,
       streamPassId,
+      rawTextSummary,
+      targetRole,
+      shopId,
+      shopName,
     } = req.body || {};
 
     if (!subject || !description || !userEmail) {
@@ -1203,16 +1848,29 @@ app.post('/api/issues/create', async (req: Request, res: Response) => {
 
     const id = `iss_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const nowIso = new Date().toISOString();
+    const resolvedTargetRole = targetRole === 'shop_owner' && shopId ? 'shop_owner' : 'app_owner';
+    const rawCat = String(category || 'general').trim();
+    const resolvedCategory =
+      resolvedTargetRole === 'shop_owner'
+        ? ['payment', 'shop_order', 'order_problem', 'delivery_issue'].includes(rawCat)
+          ? rawCat
+          : 'shop_order'
+        : rawCat;
+    const recipientAuthorityLabel =
+      resolvedTargetRole === 'shop_owner' && shopName
+        ? `Shop Owner (${shopName})`
+        : 'App Owner Helpdesk';
 
     serverDb
       .prepare(`
         INSERT INTO app_issues (
           id, user_id, user_name, user_email, user_mobile, user_role,
+          user_pin, user_area, user_address,
           category, subject, description, status, payment_proof_url,
-          extracted_utr, payment_amount, payment_date, payment_app,
-          order_id, stream_pass_id, resolution_note, resolved_at,
-          resolved_by_email, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?)
+          extracted_utr, payment_amount, payment_date, payment_time, payment_app,
+          payee_name, payer_name, receipt_status, order_id, stream_pass_id, raw_text_summary, target_role, shop_id, shop_name,
+          resolution_note, resolved_at, resolved_by_email, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?)
       `)
       .run(
         id,
@@ -1221,61 +1879,101 @@ app.post('/api/issues/create', async (req: Request, res: Response) => {
         userEmail,
         userMobile || '',
         userRole || 'customer',
-        category || 'general',
+        userPin || '',
+        userArea || '',
+        userAddress || '',
+        resolvedCategory,
         subject,
         description,
         paymentProofUrl || '',
         extractedUtr || '',
         Number(paymentAmount) || 0,
         paymentDate || '',
+        paymentTime || '',
         paymentApp || '',
+        payeeName || '',
+        payerName || '',
+        receiptStatus || '',
         orderId || '',
         streamPassId || '',
+        rawTextSummary || '',
+        resolvedTargetRole,
+        shopId || '',
+        shopName || '',
         nowIso,
         nowIso
       );
 
-    const emailConfig = getEffectiveEmailConfig();
-    if (emailConfig.configured && userEmail) {
-      const html = `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
-          <div style="background: linear-gradient(135deg, #2563eb, #1d4ed8); color: white; padding: 18px 24px; border-radius: 8px 8px 0 0;">
-            <h2 style="margin: 0; font-size: 20px;">Mycarts Support Ticket Created</h2>
-            <p style="margin: 4px 0 0 0; opacity: 0.9; font-size: 13px;">Official App Owner Helpdesk</p>
-          </div>
-          <div style="padding: 20px;">
-            <p>Dear <strong>${userName || 'Customer'}</strong>,</p>
-            <p>We have received your issue report. The App Owner team is reviewing it.</p>
-            <div style="background: #f8fafc; border: 1px solid #e2e8f0; padding: 16px; border-radius: 8px; margin: 16px 0;">
-              <p style="margin: 4px 0;"><strong>Ticket ID:</strong> #${id.slice(0, 8)}</p>
-              <p style="margin: 4px 0;"><strong>Category:</strong> ${category}</p>
-              <p style="margin: 4px 0;"><strong>Subject:</strong> ${subject}</p>
-              ${extractedUtr ? `<p style="margin: 4px 0;"><strong>Payment UTR / Ref:</strong> <code style="background: #e2e8f0; padding: 2px 6px; border-radius: 4px;">${extractedUtr}</code></p>` : ''}
-              ${paymentAmount ? `<p style="margin: 4px 0;"><strong>Amount:</strong> ₹${paymentAmount}</p>` : ''}
-              <p style="margin: 4px 0;"><strong>Status:</strong> <span style="color: #d97706; font-weight: bold;">PENDING REVIEW</span></p>
-            </div>
-            <p style="font-size: 14px; color: #475569;">When the App Owner resolves this issue or sends a reply, you will receive an update at this Gmail address, and you can also check the live status directly inside your Mycarts app under <strong>Account &gt; Support Tickets</strong>.</p>
-          </div>
+    const officialSender = getEffectiveEmailConfig().smtpUser || OFFICIAL_SENDER_EMAIL;
+    const shortId = id.slice(0, 8);
+    const html = `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
+        <div style="background: linear-gradient(135deg, #2563eb, #1d4ed8); color: white; padding: 18px 24px; border-radius: 8px 8px 0 0;">
+          <div style="font-size: 11px; opacity: 0.9; font-weight: 700;">Mycarts Official App (${escapeHtml(officialSender)})</div>
+          <h2 style="margin: 2px 0 0; font-size: 20px;">Mycarts Support Ticket Created</h2>
+          <p style="margin: 4px 0 0 0; opacity: 0.9; font-size: 13px;">Assigned to: ${escapeHtml(recipientAuthorityLabel)}</p>
         </div>
-      `;
+        <div style="padding: 20px;">
+          <p>Dear <strong>${escapeHtml(userName || 'Customer')}</strong>,</p>
+          <p>We have received your issue report. ${escapeHtml(recipientAuthorityLabel)} is reviewing it.</p>
+          <div style="background: #f8fafc; border: 1px solid #e2e8f0; padding: 16px; border-radius: 8px; margin: 16px 0;">
+            <p style="margin: 4px 0;"><strong>Ticket ID:</strong> #${escapeHtml(shortId)}</p>
+            <p style="margin: 4px 0;"><strong>Category:</strong> ${escapeHtml(resolvedCategory)}</p>
+            <p style="margin: 4px 0;"><strong>Subject:</strong> ${escapeHtml(subject)}</p>
+            ${shopName ? `<p style="margin: 4px 0;"><strong>Shop Name:</strong> ${escapeHtml(shopName)}</p>` : ''}
+            ${orderId ? `<p style="margin: 4px 0;"><strong>Order / Reference ID:</strong> ${escapeHtml(orderId)}</p>` : ''}
+            ${streamPassId ? `<p style="margin: 4px 0;"><strong>Stream Pass ID:</strong> ${escapeHtml(streamPassId)}</p>` : ''}
+            ${extractedUtr ? `<p style="margin: 4px 0;"><strong>Transaction ID / UTR:</strong> <code style="background: #e2e8f0; padding: 2px 6px; border-radius: 4px; font-weight: bold;">${escapeHtml(extractedUtr)}</code></p>` : ''}
+            ${paymentAmount ? `<p style="margin: 4px 0;"><strong>Amount:</strong> ₹${escapeHtml(paymentAmount)}</p>` : ''}
+            ${paymentApp ? `<p style="margin: 4px 0;"><strong>Payment App:</strong> ${escapeHtml(paymentApp)}</p>` : ''}
+            ${payerName ? `<p style="margin: 4px 0;"><strong>Paid By (Payer):</strong> ${escapeHtml(payerName)}</p>` : ''}
+            ${payeeName ? `<p style="margin: 4px 0;"><strong>Received By (Payee):</strong> ${escapeHtml(payeeName)}</p>` : ''}
+            ${receiptStatus ? `<p style="margin: 4px 0;"><strong>Receipt Status:</strong> ${escapeHtml(receiptStatus)}</p>` : ''}
+            ${(paymentDate || paymentTime) ? `<p style="margin: 4px 0;"><strong>Payment Date / Time:</strong> ${escapeHtml([paymentDate, paymentTime].filter(Boolean).join(' • '))}</p>` : ''}
+            ${userPin ? `<p style="margin: 4px 0;"><strong>Location / PIN:</strong> ${escapeHtml(userPin)} ${userArea ? `(${escapeHtml(userArea)})` : ''}</p>` : ''}
+            <p style="margin: 4px 0;"><strong>Status:</strong> <span style="color: #d97706; font-weight: bold;">PENDING REVIEW</span></p>
+          </div>
+          ${description ? `
+            <div style="background: #f1f5f9; padding: 14px; border-radius: 8px; margin: 14px 0;">
+              <strong style="color: #334155; display: block; margin-bottom: 6px; font-size: 13px;">Issue Description:</strong>
+              <p style="margin: 0; color: #1e293b; line-height: 1.5; font-size: 13px; white-space: pre-wrap;">${escapeHtml(description)}</p>
+            </div>
+          ` : ''}
+          <p style="font-size: 14px; color: #475569;">When the issue is reviewed or resolved, you will receive an update at this Gmail address and inside your Mycarts app under <strong>Account &gt; Support Tickets</strong>.</p>
+          <p style="margin-top: 12px; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 10px;">Sent from: <strong>Mycarts Official App (${escapeHtml(officialSender)})</strong> · Support Gmail: <strong>${escapeHtml(officialSender)}</strong></p>
+        </div>
+      </div>
+    `;
 
-      if (emailConfig.provider === 'smtp') {
-        const transporter = nodemailer.createTransport({
-          host: emailConfig.smtpHost,
-          port: emailConfig.smtpPort,
-          secure: emailConfig.smtpPort === 465,
-          auth: { user: emailConfig.smtpUser, pass: emailConfig.smtpPass },
-        });
-        transporter.sendMail({
-          from: emailConfig.emailFrom,
-          to: userEmail,
-          subject: `[Mycarts Support] Ticket #${id.slice(0, 8)} Created: ${subject}`,
-          html,
-        }).catch(e => console.warn('Ticket creation email error:', e));
-      }
-    }
+    const text = [
+      `Mycarts Official App (${officialSender}) - Support Ticket Created`,
+      `Ticket ID: #${shortId}`,
+      `Assigned to: ${recipientAuthorityLabel}`,
+      `Subject: ${subject}`,
+      `Category: ${resolvedCategory}`,
+      shopName ? `Shop Name: ${shopName}` : '',
+      orderId ? `Order ID: ${orderId}` : '',
+      streamPassId ? `Stream Pass ID: ${streamPassId}` : '',
+      extractedUtr ? `UTR: ${extractedUtr}` : '',
+      paymentAmount ? `Amount: Rs.${paymentAmount}` : '',
+      paymentApp ? `Payment App: ${paymentApp}` : '',
+      payerName ? `Payer: ${payerName}` : '',
+      payeeName ? `Payee: ${payeeName}` : '',
+      receiptStatus ? `Receipt Status: ${receiptStatus}` : '',
+      paymentDate || paymentTime ? `Date/Time: ${[paymentDate, paymentTime].filter(Boolean).join(' ')}` : '',
+      `Status: PENDING REVIEW`,
+      description ? `Description:\n${description}` : '',
+      `Sent from: Mycarts Official App (${officialSender})`,
+    ].filter(Boolean).join('\n');
 
-    res.json({ ok: true, id, status: 'pending', createdAt: nowIso });
+    const mailRes = await sendAppEmail({
+      to: userEmail,
+      subject: `[Mycarts Support] Ticket #${shortId} Created: ${subject}`,
+      html,
+      text,
+    });
+
+    res.json({ ok: true, id, status: 'pending', emailSent: mailRes.sent, createdAt: nowIso });
   } catch (err: any) {
     console.error('issues/create error:', err);
     res.status(500).json({ error: err?.message || 'Failed to submit issue.' });
@@ -1288,9 +1986,23 @@ app.get('/api/issues', async (req: Request, res: Response) => {
     const caller = await verifyFirebaseBearerToken(req);
     const filterUserEmail = typeof req.query.email === 'string' ? req.query.email.trim() : '';
     const filterUserId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+    const filterShopId = typeof req.query.shopId === 'string' ? req.query.shopId.trim() : '';
 
     let rows: any[] = [];
-    if (caller?.isAdmin) {
+    if (filterShopId && caller) {
+      const ownsShop = caller.isAdmin || (await isVerifiedShopOwnerOfShop(filterShopId, caller));
+      if (ownsShop) {
+        rows = serverDb
+          .prepare(
+            "SELECT * FROM app_issues WHERE shop_id = ? AND category IN ('payment', 'shop_order', 'order_problem', 'delivery_issue') ORDER BY created_at DESC"
+          )
+          .all(filterShopId);
+      } else {
+        rows = serverDb
+          .prepare('SELECT * FROM app_issues WHERE shop_id = ? AND (user_email = ? OR user_id = ?) ORDER BY created_at DESC')
+          .all(filterShopId, caller.email, caller.uid);
+      }
+    } else if (caller?.isAdmin) {
       rows = serverDb.prepare('SELECT * FROM app_issues ORDER BY created_at DESC').all();
     } else if (caller) {
       rows = serverDb
@@ -1304,32 +2016,7 @@ app.get('/api/issues', async (req: Request, res: Response) => {
       rows = [];
     }
 
-    const mapped = rows.map((r: any) => ({
-      id: r.id,
-      userId: r.user_id,
-      userName: r.user_name,
-      userEmail: r.user_email,
-      userMobile: r.user_mobile,
-      userRole: r.user_role,
-      category: r.category,
-      subject: r.subject,
-      description: r.description,
-      status: r.status,
-      paymentProofUrl: r.payment_proof_url,
-      extractedUtr: r.extracted_utr,
-      paymentAmount: r.payment_amount,
-      paymentDate: r.payment_date,
-      paymentApp: r.payment_app,
-      orderId: r.order_id,
-      streamPassId: r.stream_pass_id,
-      resolutionNote: r.resolution_note,
-      resolvedAt: r.resolved_at,
-      resolvedByEmail: r.resolved_by_email,
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    }));
-
-    res.json({ ok: true, issues: mapped });
+    res.json({ ok: true, issues: rows.map(mapIssueRow) });
   } catch (err: any) {
     console.error('issues fetch error:', err);
     res.status(500).json({ error: err?.message || 'Failed to fetch issues.' });
@@ -1340,8 +2027,8 @@ app.post('/api/issues/update-status', async (req: Request, res: Response) => {
   setNoStore(res);
   try {
     const caller = await verifyFirebaseBearerToken(req);
-    if (!caller?.isAdmin) {
-      res.status(403).json({ error: 'Only verified App Owners can resolve or update issues.' });
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required to update issue status.' });
       return;
     }
 
@@ -1354,6 +2041,14 @@ app.post('/api/issues/update-status', async (req: Request, res: Response) => {
     const existing: any = serverDb.prepare('SELECT * FROM app_issues WHERE id = ?').get(id);
     if (!existing) {
       res.status(404).json({ error: 'Issue ticket not found.' });
+      return;
+    }
+
+    const canManage =
+      caller.isAdmin ||
+      (Boolean(existing.shop_id) && (await isVerifiedShopOwnerOfShop(existing.shop_id, caller)));
+    if (!canManage) {
+      res.status(403).json({ error: 'Only verified App Owners or the assigned Shop Owner can update this ticket.' });
       return;
     }
 
@@ -1371,59 +2066,136 @@ app.post('/api/issues/update-status', async (req: Request, res: Response) => {
       .run(status, resolutionNote || '', nowIso, caller.email, nowIso, id);
 
     let emailSent = false;
-    if (sendEmail && existing.user_email) {
-      const emailConfig = getEffectiveEmailConfig();
-      if (emailConfig.configured) {
-        const isResolved = status === 'resolved';
-        const html = `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
-            <div style="background: ${isResolved ? '#059669' : '#2563eb'}; color: white; padding: 18px 24px; border-radius: 8px 8px 0 0;">
-              <h2 style="margin: 0; font-size: 20px;">Mycarts Support: Ticket #${id.slice(0, 8)} Updated</h2>
-              <p style="margin: 4px 0 0 0; opacity: 0.9; font-size: 13px;">Status: ${status.toUpperCase()}</p>
-            </div>
-            <div style="padding: 20px;">
-              <p>Dear <strong>${existing.user_name || 'Customer'}</strong>,</p>
-              <p>The App Owner has reviewed and updated your support ticket:</p>
-              <div style="background: #f8fafc; border: 1px solid #e2e8f0; padding: 16px; border-radius: 8px; margin: 16px 0;">
-                <p style="margin: 4px 0;"><strong>Subject:</strong> ${existing.subject}</p>
-                <p style="margin: 4px 0;"><strong>Category:</strong> ${existing.category}</p>
-                <p style="margin: 4px 0;"><strong>Status:</strong> <span style="color: ${isResolved ? '#059669' : '#2563eb'}; font-weight: bold; text-transform: uppercase;">${status}</span></p>
-                ${existing.extracted_utr ? `<p style="margin: 4px 0;"><strong>UTR / Reference:</strong> ${existing.extracted_utr}</p>` : ''}
-                ${existing.payment_amount ? `<p style="margin: 4px 0;"><strong>Amount:</strong> ₹${existing.payment_amount}</p>` : ''}
-              </div>
-              ${resolutionNote ? `
-                <div style="background: #ecfdf5; border-left: 4px solid #10b981; padding: 16px; border-radius: 6px; margin: 16px 0;">
-                  <strong style="color: #065f46; display: block; margin-bottom: 6px;">Message from App Owner:</strong>
-                  <p style="margin: 0; color: #047857; line-height: 1.5; white-space: pre-wrap;">${resolutionNote}</p>
-                </div>
-              ` : ''}
-              <p style="font-size: 13px; color: #64748b;">You can also see this resolution update and status directly inside your Mycarts app under Account &gt; Support Tickets.</p>
-            </div>
-          </div>
-        `;
+    let emailProvider: string = 'none';
+    let emailError: string | undefined;
 
-        if (emailConfig.provider === 'smtp') {
-          const transporter = nodemailer.createTransport({
-            host: emailConfig.smtpHost,
-            port: emailConfig.smtpPort,
-            secure: emailConfig.smtpPort === 465,
-            auth: { user: emailConfig.smtpUser, pass: emailConfig.smtpPass },
-          });
-          transporter.sendMail({
-            from: emailConfig.emailFrom,
-            to: existing.user_email,
-            subject: `[Mycarts Support] Ticket #${id.slice(0, 8)} ${status.toUpperCase()}: ${existing.subject}`,
-            html,
-          }).catch(e => console.warn('Resolution email send error:', e));
-          emailSent = true;
-        }
-      }
+    if (sendEmail && existing.user_email) {
+      const isResolved = status === 'resolved';
+      const responderLabel =
+        !caller.isAdmin && existing.shop_name
+          ? `Shop Owner (${existing.shop_name})`
+          : 'App Owner';
+
+      const officialSender = getEffectiveEmailConfig().smtpUser || OFFICIAL_SENDER_EMAIL;
+      const shortId = id.slice(0, 8);
+      const html = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
+          <div style="background: ${isResolved ? '#059669' : status === 'rejected' ? '#dc2626' : '#2563eb'}; color: white; padding: 18px 24px; border-radius: 8px 8px 0 0;">
+            <div style="font-size: 11px; opacity: 0.9; font-weight: 700;">Mycarts Official App (${escapeHtml(officialSender)})</div>
+            <h2 style="margin: 2px 0 0; font-size: 20px;">Mycarts Support: Ticket #${escapeHtml(shortId)} Updated</h2>
+            <p style="margin: 4px 0 0 0; opacity: 0.9; font-size: 13px;">Status: ${escapeHtml(String(status).toUpperCase())}</p>
+          </div>
+          <div style="padding: 20px;">
+            <p>Dear <strong>${escapeHtml(existing.user_name || 'Customer')}</strong>,</p>
+            <p>The ${escapeHtml(responderLabel)} has reviewed and updated your support ticket:</p>
+            <div style="background: #f8fafc; border: 1px solid #e2e8f0; padding: 16px; border-radius: 8px; margin: 16px 0;">
+              <p style="margin: 4px 0;"><strong>Ticket ID:</strong> #${escapeHtml(shortId)}</p>
+              <p style="margin: 4px 0;"><strong>Subject:</strong> ${escapeHtml(existing.subject)}</p>
+              <p style="margin: 4px 0;"><strong>Category:</strong> ${escapeHtml(existing.category)}</p>
+              <p style="margin: 4px 0;"><strong>Status:</strong> <span style="color: ${isResolved ? '#059669' : status === 'rejected' ? '#dc2626' : '#2563eb'}; font-weight: bold; text-transform: uppercase;">${escapeHtml(status)}</span></p>
+              ${existing.shop_name ? `<p style="margin: 4px 0;"><strong>Shop Name:</strong> ${escapeHtml(existing.shop_name)}</p>` : ''}
+              ${existing.order_id ? `<p style="margin: 4px 0;"><strong>Order / Reference ID:</strong> ${escapeHtml(existing.order_id)}</p>` : ''}
+              ${existing.stream_pass_id ? `<p style="margin: 4px 0;"><strong>Stream Pass ID:</strong> ${escapeHtml(existing.stream_pass_id)}</p>` : ''}
+              ${existing.extracted_utr ? `<p style="margin: 4px 0;"><strong>Transaction ID / UTR:</strong> <code style="background: #e2e8f0; padding: 2px 6px; border-radius: 4px; font-weight: bold;">${escapeHtml(existing.extracted_utr)}</code></p>` : ''}
+              ${existing.payment_amount ? `<p style="margin: 4px 0;"><strong>Amount:</strong> ₹${escapeHtml(existing.payment_amount)}</p>` : ''}
+              ${existing.payment_app ? `<p style="margin: 4px 0;"><strong>Payment App:</strong> ${escapeHtml(existing.payment_app)}</p>` : ''}
+              ${existing.payer_name ? `<p style="margin: 4px 0;"><strong>Paid By:</strong> ${escapeHtml(existing.payer_name)}</p>` : ''}
+              ${existing.payee_name ? `<p style="margin: 4px 0;"><strong>Received By:</strong> ${escapeHtml(existing.payee_name)}</p>` : ''}
+              ${existing.receipt_status ? `<p style="margin: 4px 0;"><strong>Receipt Status:</strong> ${escapeHtml(existing.receipt_status)}</p>` : ''}
+              ${(existing.payment_date || existing.payment_time) ? `<p style="margin: 4px 0;"><strong>Payment Date / Time:</strong> ${escapeHtml([existing.payment_date, existing.payment_time].filter(Boolean).join(' • '))}</p>` : ''}
+            </div>
+            ${existing.description ? `
+              <div style="background: #f1f5f9; padding: 12px 14px; border-radius: 8px; margin: 14px 0; font-size: 13px;">
+                <strong style="color: #475569; display: block; margin-bottom: 4px;">Original Issue Description:</strong>
+                <p style="margin: 0; color: #334155; line-height: 1.45; white-space: pre-wrap;">${escapeHtml(existing.description)}</p>
+              </div>
+            ` : ''}
+            ${resolutionNote ? `
+              <div style="background: #ecfdf5; border-left: 4px solid #10b981; padding: 16px; border-radius: 6px; margin: 16px 0;">
+                <strong style="color: #065f46; display: block; margin-bottom: 6px;">Message from ${escapeHtml(responderLabel)}:</strong>
+                <p style="margin: 0; color: #047857; line-height: 1.5; white-space: pre-wrap;">${escapeHtml(resolutionNote)}</p>
+              </div>
+            ` : ''}
+            <p style="font-size: 13px; color: #64748b;">You can also view this resolution update inside your Mycarts app under Account &gt; Support Tickets.</p>
+            <p style="margin-top: 12px; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 10px;">Sent from: <strong>Mycarts Official App (${escapeHtml(officialSender)})</strong> · Support Gmail: <strong>${escapeHtml(officialSender)}</strong></p>
+          </div>
+        </div>
+      `;
+
+      const text = [
+        `Mycarts Official App (${officialSender}) - Support Ticket #${shortId} ${String(status).toUpperCase()}`,
+        `Subject: ${existing.subject}`,
+        `Category: ${existing.category}`,
+        `Status: ${String(status).toUpperCase()}`,
+        existing.shop_name ? `Shop: ${existing.shop_name}` : '',
+        existing.order_id ? `Order ID: ${existing.order_id}` : '',
+        existing.stream_pass_id ? `Stream Pass ID: ${existing.stream_pass_id}` : '',
+        existing.extracted_utr ? `UTR: ${existing.extracted_utr}` : '',
+        existing.payment_amount ? `Amount: Rs.${existing.payment_amount}` : '',
+        existing.payment_app ? `Payment App: ${existing.payment_app}` : '',
+        existing.payer_name ? `Payer: ${existing.payer_name}` : '',
+        existing.payee_name ? `Payee: ${existing.payee_name}` : '',
+        existing.receipt_status ? `Receipt Status: ${existing.receipt_status}` : '',
+        existing.payment_date || existing.payment_time ? `Date/Time: ${[existing.payment_date, existing.payment_time].filter(Boolean).join(' ')}` : '',
+        resolutionNote ? `\nResolution from ${responderLabel}:\n${resolutionNote}` : '',
+        existing.description ? `\nOriginal Issue:\n${existing.description}` : '',
+        `\nSent from: Mycarts Official App (${officialSender})`,
+      ].filter(Boolean).join('\n');
+
+      const mailRes = await sendAppEmail({
+        to: existing.user_email,
+        subject: `[Mycarts Support] Ticket #${shortId} ${String(status).toUpperCase()}: ${existing.subject}`,
+        html,
+        text,
+      });
+      emailSent = mailRes.sent;
+      emailProvider = mailRes.provider;
+      emailError = mailRes.error;
     }
 
-    res.json({ ok: true, id, status, emailSent, updatedAt: nowIso });
+    res.json({ ok: true, id, status, emailSent, emailProvider, reason: emailError, updatedAt: nowIso });
   } catch (err: any) {
     console.error('issues/update-status error:', err);
     res.status(500).json({ error: err?.message || 'Failed to update issue status.' });
+  }
+});
+
+app.post('/api/issues/delete', async (req: Request, res: Response) => {
+  setNoStore(res);
+  try {
+    const caller = await verifyFirebaseBearerToken(req);
+    if (!caller) {
+      res.status(401).json({ error: 'Authentication required to delete support tickets.' });
+      return;
+    }
+
+    const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    if (!id) {
+      res.status(400).json({ error: 'Ticket ID is required.' });
+      return;
+    }
+
+    const existing: any = serverDb.prepare('SELECT * FROM app_issues WHERE id = ?').get(id);
+    if (!existing) {
+      res.json({ ok: true, id, deleted: true });
+      return;
+    }
+
+    const canDelete =
+      caller.isAdmin ||
+      existing.user_id === caller.uid ||
+      (Boolean(existing.shop_id) && (await isVerifiedShopOwnerOfShop(existing.shop_id, caller)));
+
+    if (!canDelete) {
+      res.status(403).json({ error: 'Not authorized to delete this support ticket.' });
+      return;
+    }
+
+    serverDb.prepare('DELETE FROM app_issues WHERE id = ?').run(id);
+    res.json({ ok: true, id, deleted: true });
+  } catch (err: any) {
+    console.error('issues/delete error:', err);
+    res.status(500).json({ error: err?.message || 'Failed to delete issue ticket.' });
   }
 });
 

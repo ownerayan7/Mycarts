@@ -11,11 +11,12 @@ import {
   MapPin,
   Store,
   UserCheck,
+  HelpCircle,
 } from 'lucide-react';
 import { tr } from '../i18n';
 import type { Language } from '../types';
 
-export type PolicySectionId = 'return' | 'refund' | 'privacy' | 'disclaimer' | 'about';
+export type PolicySectionId = 'return' | 'refund' | 'privacy' | 'disclaimer' | 'about' | 'issue';
 
 export const MCART_SUPPORT = {
   phone: '8001507648',
@@ -50,19 +51,14 @@ export function formatDurationCompact(ms: number, lang: Language = 'bn'): string
   const days = Math.floor(totalHours / 24);
   const hours = totalHours % 24;
   const mins = Math.floor((ms % (1000 * 60 * 60)) / (1000 * 60));
-  if (lang === 'bn') {
-    if (days > 0) return `${days} দিন ${hours} ঘণ্টা বাকি`;
-    if (hours > 0) return `${hours} ঘণ্টা ${mins} মিনিট বাকি`;
-    return `${Math.max(1, mins)} মিনিট বাকি`;
+  if (days > 0) {
+    return tr(lang, `${days} দিন ${hours} ঘণ্টা বাকি`, `${days}d ${hours}h left`, `${days} दिन ${hours} घंटे बाकी`);
   }
-  if (lang === 'hi') {
-    if (days > 0) return `${days} दिन ${hours} घंटे बाकी`;
-    if (hours > 0) return `${hours} घंटे ${mins} मिनट बाकी`;
-    return `${Math.max(1, mins)} मिनट बाकी`;
+  if (hours > 0) {
+    return tr(lang, `${hours} ঘণ্টা ${mins} মিনিট বাকি`, `${hours}h ${mins}m left`, `${hours} घंटे ${mins} मिनट बाकी`);
   }
-  if (days > 0) return `${days}d ${hours}h left`;
-  if (hours > 0) return `${hours}h ${mins}m left`;
-  return `${Math.max(1, mins)}m left`;
+  const m = Math.max(1, mins);
+  return tr(lang, `${m} মিনিট বাকি`, `${m}m left`, `${m} मिनट बाकी`);
 }
 
 export function formatWindowLabel(hours: number, lang: Language = 'bn'): string {
@@ -71,19 +67,15 @@ export function formatWindowLabel(hours: number, lang: Language = 'bn'): string 
   }
   if (hours % 24 === 0) {
     const days = hours / 24;
-    if (lang === 'bn') return `${days} দিনের রিটার্ন`;
-    if (lang === 'hi') return `${days} दिन रिटर्न`;
     return tr(lang, `${days} দিনের রিটার্ন`, `${days}d Return`, `${days} दिन रिटर्न`);
   }
-  if (lang === 'bn') return `${hours} ঘণ্টার রিটার্ন`;
-  if (lang === 'hi') return `${hours} घंटे रिटर्न`;
   return tr(lang, `${hours} ঘণ্টার রিটার্ন`, `${hours}h Return`, `${hours} घंटे रिटर्न`);
 }
 
 interface PolicyPoint {
   title: string;
   body: string;
-  roleTag?: 'both' | 'customer' | 'owner';
+  roleTag?: 'both' | 'customer' | 'owner' | 'app_owner' | 'all';
 }
 
 interface PolicyDefinition {
@@ -487,6 +479,88 @@ export const POLICY_DEFINITIONS: PolicyDefinition[] = [
       ],
     },
   },
+  {
+    id: 'issue',
+    number: '6',
+    label: {
+      bn: 'অভিযোগ নীতি (Issue Policy)',
+      en: 'Issue Policy',
+      hi: 'शिकायत नीति (Issue Policy)',
+    },
+    subtitle: {
+      bn: 'দোকানদার ও অ্যাপ ওনারের কাছে অভিযোগ পাঠানো, পেমেন্ট UTR যাচাই এবং সমাধানের নিয়মাবলী',
+      en: 'Rules for reporting issues to Shop Owners or App Owner, UTR proof verification, and resolution',
+      hi: 'दुकानदार और ऐप ओनर को शिकायत भेजने, UTR सत्यापन व समाधान के नियम',
+    },
+    points: {
+      bn: [
+        {
+          title: 'দোকানদারের কাছে শুধুমাত্র পেমেন্ট ও অর্ডার অভিযোগ',
+          roleTag: 'both',
+          body: 'কাস্টমাররা দোকানদারের কাছে শুধুমাত্র পেমেন্ট সংক্রান্ত ও অর্ডার সংক্রান্ত অভিযোগ পাঠাতে পারবেন। দোকানদার তার নিজস্ব প্যানেল থেকেই রসিদ ও UTR যাচাই করে স্ট্যাটাস আপডেট, Gmail উত্তর এবং সমাধানের পর টিকেট ডিলিট করতে পারবেন।',
+        },
+        {
+          title: 'অ্যাপ ওনারের কাছে সবার সব ধরনের সাপোর্ট',
+          roleTag: 'app_owner',
+          body: 'কাস্টমার ও দোকানদার উভয়েই স্ট্রিম পাস, দোকান সাবস্ক্রিপশন, পেমেন্ট/UTR, অর্ডার, অ্যাকাউন্ট বা লগইন সমস্যা, অ্যাপের কারিগরি ত্রুটি কিংবা সাধারণ অভিযোগ সরাসরি অ্যাপ ওনারের কাছে পাঠাতে পারবেন।',
+        },
+        {
+          title: 'আসল পেমেন্ট রসিদ ও UTR যাচাই বাধ্যতামূলক',
+          roleTag: 'all',
+          body: 'পেমেন্ট সংক্রান্ত যেকোনো অভিযোগে Transaction ID / UTR অথবা পেমেন্ট স্ক্রিনশট দেওয়া জরুরি। ব্যাংক/UPI/Razorpay স্টেটমেন্টের সাথে না মিললে কোনো পেমেন্ট অটো-অ্যাপ্রুভ হবে না; ভুল বা ভুয়া UTR সরাসরি Reject করা হবে।',
+        },
+        {
+          title: 'Gmail নোটিফিকেশন ও ৩ দিনের রিফান্ড সুরক্ষা',
+          roleTag: 'all',
+          body: 'অভিযোগের স্ট্যাটাস পরিবর্তন (Pending → In Review → Resolved/Rejected) ও উত্তর My Issues পাতায় এবং লগইন করা Gmail-এ স্বয়ংক্রিয়ভাবে পৌঁছে যাবে।',
+        },
+      ],
+      en: [
+        {
+          title: 'Shop Owner Scope: Payment & Order Issues Only',
+          roleTag: 'both',
+          body: 'Customers can send only Payment Related and Order Related complaints directly to a Shop Owner. Shop Owners verify receipts and UTR inside their shop panel, update status, reply via Gmail, and delete closed tickets.',
+        },
+        {
+          title: 'App Owner Scope: Full Support for Everyone',
+          roleTag: 'app_owner',
+          body: 'Both Customers and Shop Owners can report Stream Pass, Store Plan billing, payment/order disputes, account/login help, technical bugs, and general queries directly to the App Owner helpdesk.',
+        },
+        {
+          title: 'Mandatory Receipt & Transaction ID / UTR Verification',
+          roleTag: 'all',
+          body: 'Payment complaints require a valid Transaction ID / UTR or payment screenshot. Neither Shop Owners nor the App Owner auto-approve claims without matching bank/UPI/Razorpay settlement.',
+        },
+        {
+          title: 'Automated Gmail Updates & Resolution Tracking',
+          roleTag: 'all',
+          body: 'Every status change (Pending, In Review, Resolved, Rejected) and written reply is reflected inside My Issues and emailed automatically to your registered Gmail.',
+        },
+      ],
+      hi: [
+        {
+          title: 'दुकानदार के लिए केवल पेमेंट और ऑर्डर शिकायतें',
+          roleTag: 'both',
+          body: 'ग्राहक दुकानदार को केवल पेमेंट और ऑर्डर से जुड़ी शिकायतें ही भेज सकते हैं। दुकानदार अपने पैनल से रसीद व UTR जांचकर उत्तर दे सकते हैं।',
+        },
+        {
+          title: 'ऐप ओनर के लिए सभी प्लेटफॉर्म समस्याएं',
+          roleTag: 'app_owner',
+          body: 'ग्राहक और दुकानदार दोनों स्ट्रीम पास, अकाउंट/लॉगिन, तकनीकी त्रुटि या अन्य सामान्य शिकायतें सीधे ऐप ओनर को भेज सकते हैं।',
+        },
+        {
+          title: 'असली पेमेंट रसीद व UTR सत्यापन अनिवार्य',
+          roleTag: 'all',
+          body: 'पेमेंट शिकायत के लिए सही Transaction ID / UTR या रसीद देना आवश्यक है। बैंक/UPI से मिलान हुए बिना कोई पेमेंट स्वीकृत नहीं होगा।',
+        },
+        {
+          title: 'Gmail अलर्ट और ट्रैकिंग',
+          roleTag: 'all',
+          body: 'हर स्टेटस अपडेट और उत्तर आपके My Issues पेज और Gmail पर अपने आप भेज दिया जाएगा।',
+        },
+      ],
+    },
+  },
 ];
 
 interface PolicyGuideContentProps {
@@ -527,13 +601,21 @@ export const PolicyGuideContent: React.FC<PolicyGuideContentProps> = ({
         return <AlertTriangle className="w-4 h-4 shrink-0" />;
       case 'about':
         return <Info className="w-4 h-4 shrink-0" />;
+      case 'issue':
+        return <HelpCircle className="w-4 h-4 shrink-0" />;
     }
   };
 
-  const roleBadgeLabel = (tag?: 'both' | 'customer' | 'owner') => {
+  const roleBadgeLabel = (tag?: 'both' | 'customer' | 'owner' | 'app_owner' | 'all') => {
     if (!tag) return null;
     if (tag === 'owner') {
       return tr(lang, 'দোকানদার', 'Shop Owner', 'दुकानदार');
+    }
+    if (tag === 'app_owner') {
+      return tr(lang, 'অ্যাপ ওনার ও সবার জন্য', 'App Owner & All Users', 'ऐप ओनर व सभी');
+    }
+    if (tag === 'all') {
+      return tr(lang, 'সবার জন্য (কাস্টমার, দোকানদার ও অ্যাপ ওনার)', 'All (Customer, Shop & App Owner)', 'सभी के लिए');
     }
     if (tag === 'customer') {
       return tr(lang, 'কাস্টমার', 'Customer', 'ग्राहक');
@@ -555,7 +637,7 @@ export const PolicyGuideContent: React.FC<PolicyGuideContentProps> = ({
                 {tr(lang, def.label.bn, def.label.en, def.label.hi)}
               </h4>
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
-                {def.subtitle[safeLang]}
+                {tr(lang, def.subtitle.bn, def.subtitle.en, def.subtitle.hi)}
               </p>
             </div>
           </div>
@@ -703,7 +785,7 @@ export const PolicyGuideContent: React.FC<PolicyGuideContentProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-2.5 auto-rows-fr">
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 auto-rows-fr">
         {POLICY_DEFINITIONS.map((def) => {
           const selected = def.id === activeDef.id;
           return (

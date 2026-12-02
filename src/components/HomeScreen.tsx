@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { reverseGeocodeCoords } from '../api';
+import { resolveAddressFromCoords } from '../utils/gpsLocation';
 import { recordSearchedPinFirestore } from '../services/firestoreDb';
 import { pickLocalized, t, tr } from '../i18n';
 import { formatWindowLabel } from './PolicyGuideContent';
@@ -242,7 +242,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       try {
         const lat = pos.coords.latitude;
         const lng = pos.coords.longitude;
-        const res = await reverseGeocodeCoords(lat, lng, { record: false });
+        const res = await resolveAddressFromCoords(lat, lng, { record: false });
 
         if (res.pinCode && res.pinCode.length === 6) {
           const detectedArea = res.areaName || `PIN ${res.pinCode}`;
@@ -744,7 +744,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               <>
                 <button
                   type="button"
-                  aria-label="Previous offer"
+                  aria-label={tr(language, 'আগের অফার', 'Previous offer', 'पिछला ऑफ़र')}
                   onClick={(e) => {
                     e.stopPropagation();
                     setActiveOfferIndex((prev) => (prev - 1 + offers.length) % offers.length);
@@ -755,7 +755,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 </button>
                 <button
                   type="button"
-                  aria-label="Next offer"
+                  aria-label={tr(language, 'পরবর্তী অফার', 'Next offer', 'अगला ऑफ़र')}
                   onClick={(e) => {
                     e.stopPropagation();
                     setActiveOfferIndex((prev) => (prev + 1) % offers.length);
@@ -1055,7 +1055,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs">
                 <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                 <select
-                  aria-label="Sort products"
+                  aria-label={tr(language, 'প্রোডাক্ট সাজান', 'Sort products', 'प्रोडक्ट क्रमबद्ध करें')}
                   value={sortMode}
                   onChange={(e) => setSortMode(e.target.value as SortMode)}
                   className="bg-transparent text-xs font-semibold text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer"

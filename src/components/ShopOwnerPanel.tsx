@@ -11,11 +11,15 @@ import {
   deleteCouponFirestore,
   deleteOfferFirestore,
   deleteProductFirestore,
+  deleteAppIssue,
+  extractPaymentDetailsFromImage,
+  fetchAppIssues,
   getShopSecret,
   hasPasswordProviderLinked,
   redeemCouponFirestore,
   saveOrUpdateAccountPassword,
   toggleCouponFirestore,
+  updateAppIssueStatus,
   updateOrderByShopFirestore,
   updateProductFirestore,
   updateShopFirestore,
@@ -31,9 +35,11 @@ import {
 import { validateUpiUtr } from '../utils/utrValidator';
 import type {
   AppConfig,
+  AppIssueTicket,
   Coupon,
   CouponDiscountType,
   HighlightOffer,
+  IssueStatus,
   Language,
   Order,
   OrderStatus,
@@ -98,7 +104,19 @@ import {
   Power,
   Lock,
   X,
+  HelpCircle,
+  Send,
+  RefreshCw,
+  Mail,
+  Crosshair,
+  Loader2,
+  Search,
 } from 'lucide-react';
+import {
+  detectLocationAndAddress,
+  GpsDetectError,
+  type DetectedLocationResult,
+} from '../utils/gpsLocation';
 
 interface ShopOwnerPanelProps {
   language: Language;
@@ -175,10 +193,48 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
 
   const dirtyShopRef = useRef(false);
   const [activeTab, setActiveTab] = useState<
-    'orders' | 'products' | 'offers' | 'coupons' | 'settings' | 'support' | 'policies'
+    'orders' | 'products' | 'offers' | 'coupons' | 'issues' | 'settings' | 'support' | 'policies'
   >('orders');
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+
+  // Shop Complaints / Support Issues State (strictly Payment & Order issues for this shop)
+  const [shopIssues, setShopIssues] = useState<AppIssueTicket[]>([]);
+  const [shopIssuesLoading, setShopIssuesLoading] = useState(false);
+  const [shopIssueFilterStatus, setShopIssueFilterStatus] = useState<'all' | IssueStatus>('all');
+  const [shopIssueFilterCategory, setShopIssueFilterCategory] = useState<'all' | 'payment' | 'shop_order'>('all');
+  const [shopIssueSearch, setShopIssueSearch] = useState('');
+  const [updatingIssueId, setUpdatingIssueId] = useState<string | null>(null);
+  const [issueNoteDraft, setIssueNoteDraft] = useState<Record<string, string>>({});
+  const [issueStatusDraft, setIssueStatusDraft] = useState<Record<string, IssueStatus>>({});
+  const [issueNotice, setIssueNotice] = useState('');
+  const [issueError, setIssueError] = useState('');
+  const [viewingProofUrl, setViewingProofUrl] = useState<string | null>(null);
+  const [confirmDeleteIssueId, setConfirmDeleteIssueId] = useState<string | null>(null);
+  const [deletingIssueId, setDeletingIssueId] = useState<string | null>(null);
+  const [copiedIssueUtrId, setCopiedIssueUtrId] = useState<string | null>(null);
+
+  const loadShopIssues = async () => {
+    if (!shop?.id || !panelUnlocked) return;
+    setShopIssuesLoading(true);
+    try {
+      const list = await fetchAppIssues({ shopId: shop.id });
+      const paymentAndOrderOnly = list.filter((t) =>
+        ['payment', 'shop_order', 'order_problem', 'delivery_issue'].includes(t.category)
+      );
+      setShopIssues(paymentAndOrderOnly);
+    } catch (e) {
+      console.warn('Failed to load shop issues:', e);
+    } finally {
+      setShopIssuesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (shop?.id && panelUnlocked && (activeTab === 'issues' || shopIssues.length === 0)) {
+      void loadShopIssues();
+    }
+  }, [shop?.id, panelUnlocked, activeTab]);
 
   // Card saving states
   const [regSaving, setRegSaving] = useState(false);
@@ -251,6 +307,57 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
   const [qrLinkStatus, setQrLinkStatus] = useState('');
   const [qrImageUrl, setQrImageUrl] = useState('');
   const [coords, setCoords] = useState({ lat: user.lat || 22.5726, lng: user.lng || 88.3526 });
+  const [shopGpsLoading, setShopGpsLoading] = useState(false);
+  const [shopGpsNotice, setShopGpsNotice] = useState('');
+  const [shopGpsError, setShopGpsError] = useState('');
+
+  const applyDetectedShopLocation = (loc: DetectedLocationResult) => {
+    dirtyShopRef.current = true;
+    setCoords({ lat: loc.lat, lng: loc.lng });
+    if (loc.pinCode && loc.pinCode.length === 6) setPinCode(loc.pinCode);
+    if (loc.areaName) setAreaName(loc.areaName);
+    if (loc.fullAddress) setAddress(loc.fullAddress);
+    setShopGpsError('');
+    if (loc.pinCode || loc.areaName || loc.fullAddress) {
+      setShopGpsNotice(
+        tr(
+          language,
+          `দোকানের লোকেশন অটো-ডিটেক্ট হয়েছে!${loc.pinCode ? ` PIN: ${loc.pinCode}` : ''}${loc.areaName ? ` (${loc.areaName})` : ''}`,
+          `Shop location auto-filled!${loc.pinCode ? ` PIN: ${loc.pinCode}` : ''}${loc.areaName ? ` (${loc.areaName})` : ''}`,
+          `दुकान की लोकेशन ऑटो-फिल हो गई!${loc.pinCode ? ` PIN: ${loc.pinCode}` : ''}${loc.areaName ? ` (${loc.areaName})` : ''}`
+        )
+      );
+    }
+  };
+
+  const handleDetectShopGps = async () => {
+    if (shopGpsLoading) return;
+    setShopGpsLoading(true);
+    setShopGpsError('');
+    setShopGpsNotice('');
+    try {
+      const detected = await detectLocationAndAddress();
+      applyDetectedShopLocation(detected);
+    } catch (err: any) {
+      setShopGpsError(
+        err instanceof GpsDetectError && err.code === 'PERMISSION_DENIED'
+          ? tr(
+              language,
+              'GPS পারমিশন ব্লক করা আছে। ব্রাউজারে লোকেশন Allow করে আবার চেষ্টা করুন।',
+              'Location permission denied. Allow location access in browser and try again.',
+              'लोकेशन अनुमति अस्वीकृत हुई। ब्राउज़र में लोकेशन Allow करके पुनः प्रयास करें।'
+            )
+          : tr(
+              language,
+              'GPS দিয়ে লোকেশন পাওয়া যায়নি। ডিভাইসের Location অন করুন বা হাতে লিখুন।',
+              'Could not auto-detect location. Turn on GPS or fill in manually.',
+              'GPS से लोकेशन नहीं मिल सकी। कृपया लोकेशन ऑन करें या मैन्युअल भरें।'
+            )
+      );
+    } finally {
+      setShopGpsLoading(false);
+    }
+  };
 
   // New Product State
   const [prodName, setProdName] = useState('');
@@ -289,6 +396,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
     returnPolicyNote: '',
   });
   const [refundRefDrafts, setRefundRefDrafts] = useState<Record<string, string>>({});
+  const [scanningRefundOrderId, setScanningRefundOrderId] = useState<string | null>(null);
 
   // New Boost Offer State
   const [offerTitle, setOfferTitle] = useState('');
@@ -1039,9 +1147,9 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
         offerPayMethod === 'upi_qr'
           ? tr(
               language,
-              'অনুগ্রহ করে App Owner-কে পেমেন্ট করে সঠিক ১২-সংখ্যার UTR লিখুন।',
-              'Please complete the UPI payment and enter a valid 12-digit UTR.',
-              'कृपया UPI भुगतान करके सही 12-अंकों का UTR दर्ज करें।'
+              'অনুগ্রহ করে App Owner-কে পেমেন্ট করে সঠিক Transaction ID / UTR লিখুন।',
+              'Please complete the UPI payment and enter a valid Transaction ID / UTR.',
+              'कृपया UPI भुगतान करके सही Transaction ID / UTR दर्ज करें।'
             )
           : tr(
               language,
@@ -1300,6 +1408,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
       trackingNote?: string;
       returnStatus?: 'none' | 'requested' | 'approved' | 'returned' | 'rejected';
       refundStatus?: 'none' | 'pending' | 'refunded' | 'overdue';
+      refundAmount?: number;
       refundRef?: string;
       cancelReason?: string;
     }
@@ -1316,14 +1425,98 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
           recipientName: ord.customerName,
           category: 'customer_order',
           itemTitle: `${ord.shopName} (#${ord.id.slice(-6)})`,
+          orderId: ord.id,
+          shopName: ord.shopName,
+          orderItems: ord.items.map((i) => ({ name: i.name, quantity: i.quantity, price: i.price })),
+          subtotal: ord.subtotal,
+          deliveryFee: ord.deliveryFee,
+          deliveryType: ord.deliveryType,
+          deliveryAddress: ord.customerAddress,
           originalAmount: ord.subtotal + ord.deliveryFee,
           discountAmount: ord.discountAmount || 0,
           couponCode: ord.couponCode,
           amountPaid: ord.totalAmount,
-          paymentMethod: ord.paymentMode === 'COD' ? 'Cash on Delivery (Confirmed Paid)' : 'UPI / Shop Owner Verified',
+          paymentMethod:
+            ord.paymentMode === 'COD'
+              ? 'Cash on Delivery (Confirmed Paid)'
+              : ord.paymentRef?.startsWith('pay_')
+                ? 'Razorpay'
+                : ord.totalAmount === 0
+                  ? 'Free Coupon (100% Off)'
+                  : 'UPI / Shop Owner Verified',
           paymentRef: ord.paymentRef || ord.id,
           paymentStatus: 'approved',
           approvalPendingFrom: 'none',
+        });
+      } else if (payload.refundStatus === 'refunded' && ord.refundStatus !== 'refunded' && ord.customerEmail) {
+        const refAmt = payload.refundAmount || ord.refundAmount || ord.totalAmount;
+        const refCode = payload.refundRef || ord.refundRef || 'UPI';
+        void notifyPaymentEvent({
+          language,
+          recipientUid: ord.customerId,
+          recipientEmail: ord.customerEmail,
+          recipientName: ord.customerName,
+          category: 'customer_order',
+          itemTitle: `${ord.shopName} (#${ord.id.slice(-6)})`,
+          orderId: ord.id,
+          shopName: ord.shopName,
+          orderItems: ord.items.map((i) => ({ name: i.name, quantity: i.quantity, price: i.price })),
+          subtotal: ord.subtotal,
+          deliveryFee: ord.deliveryFee,
+          deliveryType: ord.deliveryType,
+          deliveryAddress: ord.customerAddress,
+          originalAmount: ord.subtotal + ord.deliveryFee,
+          discountAmount: ord.discountAmount || 0,
+          couponCode: ord.couponCode,
+          amountPaid: ord.totalAmount,
+          paymentMethod: 'UPI / Bank Refund',
+          paymentRef: refCode,
+          paymentStatus: 'paid',
+          customStatusBadge: tr(language, 'টাকা রিফান্ড সম্পন্ন', 'Refund Completed', 'रिफंड पूरा हुआ'),
+          statusMessage: tr(
+            language,
+            `অর্ডার ${ord.id}-এর জন্য ₹${refAmt} রিফান্ড সফলভাবে সম্পন্ন হয়েছে। রেফারেন্স: ${refCode}`,
+            `Refund of ₹${refAmt} completed for order ${ord.id}. Reference: ${refCode}`,
+            `ऑर्डर ${ord.id} के लिए ₹${refAmt} रिफंड पूरा हुआ। संदर्भ: ${refCode}`
+          ),
+          refundAmount: refAmt,
+          refundRef: refCode,
+        });
+      } else if (
+        (payload.paymentStatus === 'Failed' || payload.orderStatus === 'Cancelled') &&
+        ord.orderStatus !== 'Cancelled' &&
+        ord.customerEmail
+      ) {
+        void notifyPaymentEvent({
+          language,
+          recipientUid: ord.customerId,
+          recipientEmail: ord.customerEmail,
+          recipientName: ord.customerName,
+          category: 'customer_order',
+          itemTitle: `${ord.shopName} (#${ord.id.slice(-6)})`,
+          orderId: ord.id,
+          shopName: ord.shopName,
+          orderItems: ord.items.map((i) => ({ name: i.name, quantity: i.quantity, price: i.price })),
+          subtotal: ord.subtotal,
+          deliveryFee: ord.deliveryFee,
+          deliveryType: ord.deliveryType,
+          deliveryAddress: ord.customerAddress,
+          originalAmount: ord.subtotal + ord.deliveryFee,
+          discountAmount: ord.discountAmount || 0,
+          couponCode: ord.couponCode,
+          amountPaid: ord.totalAmount,
+          paymentMethod: ord.paymentMode === 'UPI' ? 'UPI / QR (Verification Failed / Rejected)' : ord.paymentMode,
+          paymentRef: ord.paymentRef || ord.id,
+          paymentStatus: 'rejected',
+          approvalPendingFrom: 'none',
+          statusMessage:
+            payload.cancelReason ||
+            tr(
+              language,
+              'দোকানদার আপনার পেমেন্ট / অর্ডার যাচাই করতে পারেননি। সঠিক Transaction ID / UTR দিয়ে আবার চেষ্টা করুন।',
+              'Shop owner could not verify your payment / order. Please re-check your Transaction ID / UTR.',
+              'दुकानदार आपका भुगतान सत्यापित नहीं कर सके। कृपया सही Transaction ID / UTR जांचें।'
+            ),
         });
       }
       setSuccessMsg(
@@ -1408,12 +1601,12 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
           {shop && (
             <button
               type="button"
               onClick={() => updateShopFirestore(shop.id, user.id, { isOpen: !shop.isOpen })}
-              className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-xl border cursor-pointer transition-colors ${
+              className={`col-span-2 sm:col-span-1 w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-bold rounded-xl border cursor-pointer transition-colors ${
                 shop.isOpen
                   ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
                   : 'bg-red-50 dark:bg-red-950/50 border-red-300 dark:border-red-900 text-red-700 dark:text-red-300'
@@ -1430,18 +1623,18 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
           <button
             type="button"
             onClick={() => setShowShopPwdBox((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-200 rounded-xl hover:bg-blue-100 dark:hover:bg-blue-900 cursor-pointer"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-200 rounded-xl hover:bg-blue-100 dark:hover:bg-blue-900 cursor-pointer"
           >
-            <ShieldCheck className="w-3.5 h-3.5" />
-            <span>{tr(language, 'পাসওয়ার্ড সেট/বদলান', 'Set/Change Password', 'पासवर्ड बदलें')}</span>
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{tr(language, 'পাসওয়ার্ড সেট/বদলান', 'Set/Change Password', 'पासवर्ड बदलें')}</span>
           </button>
           <button
             type="button"
             onClick={() => setPanelUnlocked(false)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
           >
-            <Lock className="w-3.5 h-3.5" />
-            <span>{tr(language, 'লক / অ্যাকাউন্ট বদলান', 'Lock / Switch', 'लॉक / बदलें')}</span>
+            <Lock className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{tr(language, 'লক / অ্যাকাউন্ট বদলান', 'Lock / Switch', 'लॉक / बदलें')}</span>
           </button>
         </div>
       </div>
@@ -1928,6 +2121,37 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
               </div>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                  {tr(language, 'দোকানের ঠিকানা ও PIN কোড', 'Shop Address & PIN Code', 'दुकान का पता और PIN कोड')}
+                </p>
+                {shopGpsNotice && (
+                  <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 mt-0.5">{shopGpsNotice}</p>
+                )}
+                {shopGpsError && (
+                  <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 mt-0.5">{shopGpsError}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={shopGpsLoading}
+                onClick={() => void handleDetectShopGps()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer disabled:opacity-60 shrink-0"
+              >
+                {shopGpsLoading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Crosshair className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {shopGpsLoading
+                    ? t(language, 'gpsDetecting')
+                    : tr(language, 'GPS দিয়ে ঠিকানা অটো-ফিল করুন', 'Auto-Fill via GPS', 'GPS से पता ऑटो-फिल करें')}
+                </span>
+              </button>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">{t(language, 'pinLabel')}</label>
@@ -2077,7 +2301,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                       type={showShopRzpSecret ? 'text' : 'password'}
                       value={shopRazorpayKeySecret}
                       onChange={(e) => setShopRazorpayKeySecret(e.target.value)}
-                      placeholder="Key Secret (Optional)"
+                      placeholder={tr(language, 'Key Secret (ঐচ্ছিক)', 'Key Secret (Optional)', 'Key Secret (वैकल्पिक)')}
                       className="w-full pl-3 pr-9 py-2 text-xs font-mono bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg"
                     />
                     <button
@@ -2159,7 +2383,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                     type="text"
                     value={merchantDocumentNumber}
                     onChange={(e) => setMerchantDocumentNumber(e.target.value)}
-                    placeholder="MID / PAN / GST (Optional)"
+                    placeholder={tr(language, 'MID / PAN / GST (ঐচ্ছিক)', 'MID / PAN / GST (Optional)', 'MID / PAN / GST (वैकल्पिक)')}
                     className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                 </div>
@@ -2194,8 +2418,10 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
             <MapLocationWidget
               lat={coords.lat}
               lng={coords.lng}
+              address={address || `${areaName}${pinCode ? `, PIN ${pinCode}` : ''}`}
               interactive={true}
               onChange={setCoords}
+              onLocationDetected={applyDetectedShopLocation}
               heightClass="h-48"
               language={language}
             />
@@ -2241,6 +2467,11 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                   id: 'coupons',
                   label: tr(language, `প্রোমো কুপন (${shopCoupons.length})`, `Coupons (${shopCoupons.length})`, `कूपन (${shopCoupons.length})`),
                   icon: TicketPercent,
+                },
+                {
+                  id: 'issues',
+                  label: tr(language, `পেমেন্ট ও অর্ডার অভিযোগ (${shopIssues.length})`, `Payment & Order (${shopIssues.length})`, `पेमेंट व ऑर्डर (${shopIssues.length})`),
+                  icon: HelpCircle,
                 },
                 {
                   id: 'settings',
@@ -2293,12 +2524,13 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                   const currentDate = draft.deliveryDate ?? (ord.deliveryDate || '');
                   const currentNote = draft.trackingNote ?? (ord.trackingNote || '');
 
-                  const etaPresets =
-                    language === 'bn'
-                      ? ['১৫ মিনিটের মধ্যে', '৩০ মিনিটের মধ্যে', '১ ঘণ্টার মধ্যে', 'আজ সন্ধ্যার মধ্যে', 'আগামীকাল ডেলিভারি']
-                      : language === 'hi'
-                        ? ['15 मिनट के अंदर', '30 मिनट के अंदर', '1 घंटे के अंदर', 'आज शाम तक', 'कल डिलीवरी']
-                        : ['Within 15 mins', 'Within 30 mins', 'Within 1 hour', 'Today Evening', 'Tomorrow'];
+                  const etaPresets = [
+                    tr(language, '১৫ মিনিটের মধ্যে', 'Within 15 mins', '15 मिनट के अंदर'),
+                    tr(language, '৩০ মিনিটের মধ্যে', 'Within 30 mins', '30 मिनट के अंदर'),
+                    tr(language, '১ ঘণ্টার মধ্যে', 'Within 1 hour', '1 घंटे के अंदर'),
+                    tr(language, 'আজ সন্ধ্যার মধ্যে', 'Today Evening', 'आज शाम तक'),
+                    tr(language, 'আগামীকাল ডেলিভারি', 'Tomorrow', 'कल डिलीवरी'),
+                  ];
 
                   return (
                     <div
@@ -2490,6 +2722,36 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                                 placeholder={tr(language, 'রিফান্ড UPI UTR নম্বর লিখুন', 'Enter Refund UPI UTR', 'रिफंड UPI UTR दर्ज करें')}
                                 className="flex-1 px-3 py-1.5 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                               />
+                              <label className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 rounded-lg cursor-pointer hover:bg-indigo-100">
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  disabled={scanningRefundOrderId === ord.id}
+                                  onChange={async (e) => {
+                                    const file = e.target.files?.[0];
+                                    e.target.value = '';
+                                    if (!file) return;
+                                    setScanningRefundOrderId(ord.id);
+                                    try {
+                                      const details = await extractPaymentDetailsFromImage(file);
+                                      if (details.utr) {
+                                        setRefundRefDrafts((prev) => ({ ...prev, [ord.id]: details.utr }));
+                                      }
+                                    } catch {
+                                      // ignore and let owner type manually
+                                    } finally {
+                                      setScanningRefundOrderId(null);
+                                    }
+                                  }}
+                                />
+                                <Upload className="w-3.5 h-3.5" />
+                                <span>
+                                  {scanningRefundOrderId === ord.id
+                                    ? tr(language, 'স্ক্যান হচ্ছে...', 'Scanning...', 'स्कैन...')
+                                    : tr(language, 'রসিদ (Auto UTR)', 'Scan Slip', 'रसीद स्कैन')}
+                                </span>
+                              </label>
                               <button
                                 type="button"
                                 onClick={() =>
@@ -2565,18 +2827,18 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                               <CheckCircle2 className="w-3.5 h-3.5" />
                               <span>
                                 {ord.paymentMode === 'UPI'
-                                  ? tr(language, 'পেমেন্ট যাচাই ও কনফার্ম', 'Verify & Confirm', 'सत्यापित व कन्फर्म')
+                                  ? tr(language, 'UTR যাচাই ও কনফার্ম (Approve)', 'Verify UTR & Approve', 'UTR सत्यापित व कन्फर्म')
                                   : tr(language, 'COD কনফার্ম করুন', 'Confirm COD', 'COD कन्फर्म करें')}
                               </span>
                             </button>
                           ) : ord.paymentStatus !== 'Paid' ? (
                             <button
                               type="button"
-                              onClick={() => handleOrderStatus(ord, { paymentStatus: 'Paid' })}
+                              onClick={() => handleOrderStatus(ord, { paymentStatus: 'Paid', orderStatus: 'Confirmed' })}
                               className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer"
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>{tr(language, 'টাকা পেয়েছি (Paid)', 'Mark Paid', 'भुगतान प्राप्त')}</span>
+                              <span>{tr(language, 'টাকা পেয়েছি (Approve)', 'Mark Paid & Approve', 'भुगतान प्राप्त')}</span>
                             </button>
                           ) : (
                             <button
@@ -2599,18 +2861,26 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                               onClick={() =>
                                 handleOrderStatus(ord, {
                                   paymentStatus:
-                                    ord.paymentStatus === 'Paid' || ord.paymentStatus === 'Checking'
+                                    ord.paymentStatus === 'Paid'
                                       ? ord.paymentStatus
                                       : ord.paymentMode === 'UPI'
                                         ? 'Failed'
                                         : ord.paymentStatus,
                                   orderStatus: 'Cancelled',
+                                  cancelReason:
+                                    ord.paymentMode === 'UPI' && ord.paymentStatus !== 'Paid'
+                                      ? tr(language, 'সঠিক Transaction ID / UTR মেলেনি', 'Payment UTR could not be verified', 'UTR सत्यापित नहीं हुआ')
+                                      : undefined,
                                 })
                               }
                               className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg cursor-pointer"
                             >
                               <Ban className="w-3.5 h-3.5" />
-                              <span>{tr(language, 'বাতিল / Reject', 'Reject / Cancel', 'रद्द करें')}</span>
+                              <span>
+                                {ord.paymentMode === 'UPI' && ord.paymentStatus !== 'Paid'
+                                  ? tr(language, 'ভুল UTR / বাতিল (Reject)', 'Invalid UTR / Reject', 'गलत UTR / रद्द')
+                                  : tr(language, 'বাতিল / Reject', 'Reject / Cancel', 'रद्द करें')}
+                              </span>
                             </button>
                           )}
                         </div>
@@ -2763,7 +3033,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                     disabled={!isApproved}
                     value={prodPrice}
                     onChange={(e) => setProdPrice(e.target.value)}
-                    placeholder="Price ₹"
+                    placeholder={tr(language, 'বিক্রয় দাম ₹', 'Price ₹', 'कीमत ₹')}
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                   <input
@@ -2771,7 +3041,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                     disabled={!isApproved}
                     value={prodMrp}
                     onChange={(e) => setProdMrp(e.target.value)}
-                    placeholder="MRP ₹"
+                    placeholder={tr(language, 'MRP দাম ₹', 'MRP ₹', 'MRP ₹')}
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                   <input
@@ -3337,7 +3607,64 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
 
           {/* Tab 4: Shop Promo Coupons */}
           {activeTab === 'coupons' && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div className="space-y-6">
+              {/* Master Control Card for Shop Coupons ON/OFF */}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <TicketPercent className="w-5 h-5 text-purple-600" />
+                    <span>
+                      {tr(
+                        language,
+                        'দোকানের কুপন কোড ও অফার সিস্টেম মাস্টার কন্ট্রোল',
+                        'Shop Coupon Code & Offer System Master Control',
+                        'दुकान कूपन कोड और ऑफ़र सिस्टम मास्टर कंट्रोल'
+                      )}
+                    </span>
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {tr(
+                      language,
+                      'আপনার দোকানের জন্য কুপন কোড সিস্টেম চালু (ON) বা বন্ধ (OFF) রাখুন। তৈরি করা কুপন কোড সম্পূর্ণ প্রাইভেট থাকে এবং কাস্টমারের কাছে কখনোই প্রকাশ্যে দেখানো হয় না।',
+                      'Turn ON or OFF the coupon code system for your shop. All coupon codes remain private and are never shown publicly to customers.',
+                      'अपनी दुकान के लिए कूपन कोड सिस्टम चालू या बंद करें। सभी कूपन कोड निजी रहते हैं और ग्राहकों को दिखाई नहीं देते।'
+                    )}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const nextVal = shop.couponsEnabled === false;
+                      try {
+                        await updateShopFirestore(shop.id, user.id, { couponsEnabled: nextVal });
+                        setSuccessMsg(
+                          nextVal
+                            ? tr(language, '✓ দোকানের কুপন সিস্টেম চালু করা হয়েছে।', '✓ Shop coupon system enabled.', '✓ कूपन सिस्टम चालू किया गया।')
+                            : tr(language, '✓ দোকানের কুপন সিস্টেম বন্ধ করা হয়েছে।', '✓ Shop coupon system disabled.', '✓ कूपन सिस्टम बंद किया गया।')
+                        );
+                      } catch (err: any) {
+                        setError(err?.message || 'Failed to update coupon setting');
+                      }
+                    }}
+                    className={`px-4 py-2 text-xs font-bold rounded-xl border transition-all cursor-pointer ${
+                      shop.couponsEnabled !== false
+                        ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    {shop.couponsEnabled !== false
+                      ? tr(language, '🟢 কুপন সিস্টেম: চালু (ON)', '🟢 Coupons: ON', '🟢 कूपन: चालू')
+                      : tr(language, '🔴 কুপন সিস্টেম: বন্ধ (OFF)', '🔴 Coupons: OFF', '🔴 कूपन: बंद')}
+                  </button>
+
+                  <span className="px-3.5 py-2 text-xs font-bold rounded-xl border bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700">
+                    {tr(language, '🔒 প্রাইভেট কোড (লুকানো)', '🔒 Private Codes Only', '🔒 गुप्त कूपन कोड')}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               <form
                 onSubmit={handleAddCoupon}
                 className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3"
@@ -3361,7 +3688,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                   required
                   value={couponCode}
                   onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
-                  placeholder={tr(language, 'কুপন কোড লিখুন (যেমন SAVE99)', 'Enter coupon code (e.g. SAVE99)', 'कूपन कोड लिखें')}
+                  placeholder={tr(language, 'কুপন কোড লিখুন', 'Enter coupon code', 'कूपन कोड लिखें')}
                   className="w-full px-3 py-2 text-sm font-mono uppercase bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                 />
                 <input
@@ -3530,6 +3857,18 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                       <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(cpn.code);
+                            setSuccessMsg(tr(language, `✓ কুপন কোড (${cpn.code}) কপি হয়েছে!`, `✓ Coupon code (${cpn.code}) copied!`, `✓ कूपन कोड (${cpn.code}) कॉपी हुआ!`));
+                            setTimeout(() => setSuccessMsg(''), 2000);
+                          }}
+                          className="px-3 py-1.5 text-xs font-bold rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-100 cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>{tr(language, 'কপি কোড', 'Copy Code', 'कॉपी कोड')}</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => toggleCouponFirestore(cpn.id, !cpn.isActive)}
                           className={`px-3 py-1.5 text-xs font-semibold rounded-lg border cursor-pointer ${
                             cpn.isActive
@@ -3555,7 +3894,8 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                 )}
               </div>
             </div>
-          )}
+          </div>
+        )}
 
           {/* Tab 5: Independent Settings Cards */}
           {activeTab === 'settings' && (
@@ -3565,9 +3905,34 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                 onSubmit={handleSaveShopBasicInfo}
                 className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4"
               >
-                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                  {tr(language, '১. দোকানের নাম, ঠিকানা ও যোগাযোগের তথ্য', '1. Shop Basic Details & Contact Info', '1. दुकान का नाम, पता और संपर्क जानकारी')}
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                    {tr(language, '১. দোকানের নাম, ঠিকানা ও যোগাযোগের তথ্য', '1. Shop Basic Details & Contact Info', '1. दुकान का नाम, पता और संपर्क जानकारी')}
+                  </h2>
+                  <button
+                    type="button"
+                    disabled={shopGpsLoading}
+                    onClick={() => void handleDetectShopGps()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold cursor-pointer disabled:opacity-60 shrink-0"
+                  >
+                    {shopGpsLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <Crosshair className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>
+                      {shopGpsLoading
+                        ? t(language, 'gpsDetecting')
+                        : tr(language, 'GPS দিয়ে PIN ও ঠিকানা অটো-ফিল', 'Auto-Fill PIN & Address via GPS', 'GPS से PIN व पता भरें')}
+                    </span>
+                  </button>
+                </div>
+                {shopGpsNotice && (
+                  <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">{shopGpsNotice}</p>
+                )}
+                {shopGpsError && (
+                  <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">{shopGpsError}</p>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                   <input
                     type="text"
@@ -3648,7 +4013,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                       dirtyShopRef.current = true;
                       setPhone(e.target.value);
                     }}
-                    placeholder="Phone"
+                    placeholder={tr(language, 'ফোন নম্বর', 'Phone', 'फ़ोन नंबर')}
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                   <input
@@ -3658,7 +4023,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                       dirtyShopRef.current = true;
                       setWhatsappNumber(e.target.value);
                     }}
-                    placeholder="WhatsApp"
+                    placeholder={tr(language, 'WhatsApp নম্বর', 'WhatsApp', 'WhatsApp नंबर')}
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                   <input
@@ -3759,11 +4124,13 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                 <MapLocationWidget
                   lat={coords.lat}
                   lng={coords.lng}
+                  address={address || `${areaName}${pinCode ? `, PIN ${pinCode}` : ''}`}
                   interactive={true}
                   onChange={(c) => {
                     dirtyShopRef.current = true;
                     setCoords(c);
                   }}
+                  onLocationDetected={applyDetectedShopLocation}
                   heightClass="h-56"
                   language={language}
                 />
@@ -3801,7 +4168,11 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                           : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700'
                       }`}
                     >
-                      {m === 'upi_qr' ? 'Direct UPI / QR (All Apps)' : m === 'razorpay' ? 'Razorpay Checkout' : 'Both (UPI QR + Razorpay)'}
+                      {m === 'upi_qr'
+                        ? tr(language, 'সরাসরি UPI / QR (সব অ্যাপ)', 'Direct UPI / QR (All Apps)', 'डायरेक्ट UPI / QR (सभी ऐप्स)')
+                        : m === 'razorpay'
+                          ? tr(language, 'Razorpay চেকআউট', 'Razorpay Checkout', 'Razorpay चेकआउट')
+                          : tr(language, 'উভয়ই (UPI QR + Razorpay)', 'Both (UPI QR + Razorpay)', 'दोनों (UPI QR + Razorpay)')}
                     </button>
                   ))}
                 </div>
@@ -3816,7 +4187,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                           setShopRzpTestResult(null);
                           setShopRazorpayKeyId(e.target.value);
                         }}
-                        placeholder="Razorpay Key ID"
+                        placeholder={tr(language, 'Razorpay Key ID লিখুন', 'Razorpay Key ID', 'Razorpay Key ID')}
                         className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                       />
                       <div className="relative">
@@ -3932,7 +4303,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                         dirtyShopRef.current = true;
                         setPhonePeNumber(e.target.value.replace(/\D/g, '').slice(0, 10));
                       }}
-                      placeholder="UPI Mobile"
+                      placeholder={tr(language, 'UPI মোবাইল', 'UPI Mobile', 'UPI मोबाइल')}
                       className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                     />
                     <input
@@ -3968,7 +4339,7 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
                         dirtyShopRef.current = true;
                         setMerchantDocumentNumber(e.target.value);
                       }}
-                      placeholder="Document / MID Number"
+                      placeholder={tr(language, 'ডকুমেন্ট / MID নম্বর', 'Document / MID Number', 'दस्तावेज़ / MID नंबर')}
                       className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                     />
                   </div>
@@ -4029,6 +4400,691 @@ export const ShopOwnerPanel: React.FC<ShopOwnerPanelProps> = ({
               )}
             </div>
           )}
+
+          {/* Tab: Customer Complaints & Payment Proof Tickets for this Shop (Payment & Order Only) */}
+          {activeTab === 'issues' && (() => {
+            const qLower = shopIssueSearch.trim().toLowerCase();
+            const filteredShopIssues = shopIssues.filter((t) => {
+              if (shopIssueFilterStatus !== 'all' && t.status !== shopIssueFilterStatus) return false;
+              if (shopIssueFilterCategory === 'payment' && t.category !== 'payment') return false;
+              if (
+                shopIssueFilterCategory === 'shop_order' &&
+                !['shop_order', 'order_problem', 'delivery_issue'].includes(t.category)
+              ) {
+                return false;
+              }
+              if (!qLower) return true;
+              const utrStr = (t.extractedUtr || t.utr || '').toLowerCase();
+              return (
+                (t.id || '').toLowerCase().includes(qLower) ||
+                (t.userName || '').toLowerCase().includes(qLower) ||
+                (t.userEmail || '').toLowerCase().includes(qLower) ||
+                (t.userMobile || '').toLowerCase().includes(qLower) ||
+                (t.orderId || '').toLowerCase().includes(qLower) ||
+                utrStr.includes(qLower) ||
+                (t.subject || '').toLowerCase().includes(qLower) ||
+                (t.description || '').toLowerCase().includes(qLower)
+              );
+            });
+
+            const pendingCount = shopIssues.filter((i) => i.status === 'pending').length;
+            const inReviewCount = shopIssues.filter((i) => i.status === 'in_review').length;
+            const resolvedCount = shopIssues.filter((i) => i.status === 'resolved').length;
+            const rejectedCount = shopIssues.filter((i) => i.status === 'rejected').length;
+
+            return (
+              <div className="space-y-4">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="p-3 rounded-xl bg-blue-600 text-white shadow-sm">
+                        <HelpCircle className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                          {tr(
+                            language,
+                            'পেমেন্ট ও অর্ডার অভিযোগ সমাধান',
+                            'Payment & Order Complaints',
+                            'पेमेंट और ऑर्डर शिकायतें'
+                          )}
+                        </h2>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          {tr(
+                            language,
+                            'কাস্টমারের পেমেন্ট রসিদ ও Transaction ID / UTR যাচাই করুন, স্ট্যাটাস পরিবর্তন করুন, Gmail-এ উত্তর পাঠান বা ডিলিট করুন।',
+                            'Inspect customer payment receipts & Transaction ID / UTR, change status, reply via Gmail, or delete tickets.',
+                            'ग्राहक के पेमेंट रसीद व Transaction ID / UTR जांचें, स्थिति बदलें, Gmail उत्तर भेजें या डिलीट करें।'
+                          )}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={shopIssuesLoading}
+                      onClick={() => void loadShopIssues()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${shopIssuesLoading ? 'animate-spin' : ''}`} />
+                      <span>{tr(language, 'রিফ্রেশ', 'Refresh', 'रिफ्रेश')}</span>
+                    </button>
+                  </div>
+
+                  {/* Equal Status Filter Boxes */}
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShopIssueFilterStatus('all')}
+                      className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                        shopIssueFilterStatus === 'all'
+                          ? 'bg-slate-900 text-white dark:bg-blue-600 border-slate-900 dark:border-blue-600'
+                          : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      <p className="text-[11px] font-bold opacity-80">{tr(language, 'সর্বমোট', 'Total', 'कुल')}</p>
+                      <p className="text-lg font-black">{shopIssues.length}</p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShopIssueFilterStatus('pending')}
+                      className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                        shopIssueFilterStatus === 'pending'
+                          ? 'bg-amber-500 text-white border-amber-600'
+                          : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                      }`}
+                    >
+                      <p className="text-[11px] font-bold opacity-80">{tr(language, 'অপেক্ষমান', 'Pending', 'प्रतीक्षारत')}</p>
+                      <p className="text-lg font-black">{pendingCount}</p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShopIssueFilterStatus('in_review')}
+                      className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                        shopIssueFilterStatus === 'in_review'
+                          ? 'bg-blue-600 text-white border-blue-700'
+                          : 'bg-blue-50 dark:bg-blue-950/30 border-blue-200 dark:border-blue-800 text-blue-900 dark:text-blue-200'
+                      }`}
+                    >
+                      <p className="text-[11px] font-bold opacity-80">{tr(language, 'তদন্ত চলছে', 'In Review', 'जांच जारी')}</p>
+                      <p className="text-lg font-black">{inReviewCount}</p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShopIssueFilterStatus('resolved')}
+                      className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                        shopIssueFilterStatus === 'resolved'
+                          ? 'bg-emerald-600 text-white border-emerald-700'
+                          : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                      }`}
+                    >
+                      <p className="text-[11px] font-bold opacity-80">{tr(language, 'সমাধান হয়েছে', 'Resolved', 'समाधान')}</p>
+                      <p className="text-lg font-black">{resolvedCount}</p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShopIssueFilterStatus('rejected')}
+                      className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                        shopIssueFilterStatus === 'rejected'
+                          ? 'bg-red-600 text-white border-red-700'
+                          : 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
+                      }`}
+                    >
+                      <p className="text-[11px] font-bold opacity-80">{tr(language, 'বাতিল', 'Rejected', 'रद्द')}</p>
+                      <p className="text-lg font-black">{rejectedCount}</p>
+                    </button>
+                  </div>
+
+                  {/* Search & Payment/Order Filter Only */}
+                  <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <div className="relative flex-1 min-w-[220px]">
+                      <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                      <input
+                        type="text"
+                        value={shopIssueSearch}
+                        onChange={(e) => setShopIssueSearch(e.target.value)}
+                        placeholder={tr(
+                          language,
+                          'টিকেট নং, Order ID, Transaction ID / UTR, নাম, মোবাইল বা Gmail দিয়ে খুঁজুন...',
+                          'Search by Ticket ID, Order ID, UTR, customer name, mobile or email...',
+                          'टिकट, Order ID, UTR, नाम, मोबाइल या Gmail से खोजें...'
+                        )}
+                        className="w-full pl-9 pr-3 py-2 text-xs rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <select
+                      value={shopIssueFilterCategory}
+                      onChange={(e) => setShopIssueFilterCategory(e.target.value as any)}
+                      className="px-3 py-2 text-xs font-semibold rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="all">{tr(language, 'সব (পেমেন্ট ও অর্ডার)', 'All (Payment & Order)', 'सभी (पेमेंट व ऑर्डर)')}</option>
+                      <option value="payment">{tr(language, '💳 শুধুমাত্র পেমেন্ট', '💳 Payment Only', '💳 केवल पेमेंट')}</option>
+                      <option value="shop_order">{tr(language, '🛍️ শুধুমাত্র অর্ডার', '🛍️ Order Only', '🛍️ केवल ऑर्डर')}</option>
+                    </select>
+                  </div>
+                </div>
+
+                {issueNotice && (
+                  <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold text-emerald-800 dark:text-emerald-200 flex items-center justify-between">
+                    <span>{issueNotice}</span>
+                    <button type="button" onClick={() => setIssueNotice('')} className="font-bold ml-2 cursor-pointer">×</button>
+                  </div>
+                )}
+                {issueError && (
+                  <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs font-semibold text-red-800 dark:text-red-200 flex items-center justify-between">
+                    <span>{issueError}</span>
+                    <button type="button" onClick={() => setIssueError('')} className="font-bold ml-2 cursor-pointer">×</button>
+                  </div>
+                )}
+
+                {shopIssuesLoading ? (
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-500">
+                    {tr(language, 'লোড হচ্ছে...', 'Loading shop complaints...', 'लोड हो रहा है...')}
+                  </div>
+                ) : filteredShopIssues.length === 0 ? (
+                  <div className="bg-white dark:bg-slate-900 border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center space-y-2">
+                    <HelpCircle className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
+                    <p className="text-sm font-bold text-slate-700 dark:text-slate-300">
+                      {shopIssues.length === 0
+                        ? tr(language, 'আপনার দোকানের বিরুদ্ধে কোনো পেমেন্ট বা অর্ডার অভিযোগ নেই।', 'No payment or order complaints for your shop.', 'आपकी दुकान के खिलाफ कोई शिकायत नहीं है।')
+                        : tr(language, 'সার্চ বা ফিল্টারের সাথে মিল রেখে কোনো টিকেট পাওয়া যায়নি।', 'No tickets match your active filter.', 'फ़िल्टर के अनुसार कोई टिकट नहीं मिला।')}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {filteredShopIssues.map((ticket) => {
+                      const ticketUtr = (ticket.extractedUtr || ticket.utr || '').trim();
+                      const curStatus = issueStatusDraft[ticket.id] || ticket.status;
+                      const curNote =
+                        issueNoteDraft[ticket.id] !== undefined
+                          ? issueNoteDraft[ticket.id]
+                          : ticket.resolutionNote || '';
+                      const isPaymentCat = ticket.category === 'payment';
+                      const matchedOrder = ticket.orderId ? orders.find((o) => o.id === ticket.orderId) : undefined;
+                      const isPending = ticket.status === 'pending';
+                      const isResolved = ticket.status === 'resolved';
+
+                      return (
+                        <div
+                          key={ticket.id}
+                          className={`rounded-2xl border p-5 space-y-4 bg-white dark:bg-slate-900 ${
+                            isPending
+                              ? 'border-amber-300 dark:border-amber-800/80 shadow-sm'
+                              : isResolved
+                              ? 'border-emerald-200 dark:border-emerald-800/50'
+                              : 'border-slate-200 dark:border-slate-800'
+                          }`}
+                        >
+                          {/* Header row */}
+                          <div className="flex flex-wrap items-start justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-xs font-black px-2.5 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200">
+                                  #{ticket.id}
+                                </span>
+                                <span
+                                  className={`px-2.5 py-0.5 rounded-lg text-xs font-bold ${
+                                    isPaymentCat
+                                      ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {isPaymentCat
+                                    ? tr(language, '💳 পেমেন্ট / UTR', '💳 Payment / UTR', '💳 भुगतान / UTR')
+                                    : tr(language, '🛍️ অর্ডার সংক্রান্ত', '🛍️ Order Related', '🛍️ ऑर्डर संबंधी')}
+                                </span>
+                                <span
+                                  className={`px-2.5 py-0.5 rounded-lg text-xs font-extrabold uppercase ${
+                                    ticket.status === 'resolved'
+                                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                      : ticket.status === 'in_review'
+                                      ? 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
+                                      : ticket.status === 'rejected'
+                                      ? 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300'
+                                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {ticket.status}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {tr(language, 'জমা দেওয়ার সময়:', 'Submitted:', 'दर्ज समय:')} {new Date(ticket.createdAt).toLocaleString()}
+                              </p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span className="font-bold text-slate-800 dark:text-slate-200">
+                                {ticket.userName || matchedOrder?.customerName || 'Customer'}
+                              </span>
+                              {ticket.userEmail && (
+                                <a
+                                  href={`mailto:${ticket.userEmail}?subject=${encodeURIComponent(`Re: [Mycarts #${ticket.id}] ${ticket.subject}`)}`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 hover:underline"
+                                >
+                                  <Mail className="w-3 h-3" /> {ticket.userEmail}
+                                </a>
+                              )}
+                              {(ticket.userMobile || matchedOrder?.customerMobile) && (
+                                <a
+                                  href={`tel:${ticket.userMobile || matchedOrder?.customerMobile}`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-mono hover:underline"
+                                >
+                                  <Phone className="w-3 h-3" /> {ticket.userMobile || matchedOrder?.customerMobile}
+                                </a>
+                              )}
+                              {confirmDeleteIssueId === ticket.id ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={deletingIssueId === ticket.id}
+                                    onClick={async () => {
+                                      setDeletingIssueId(ticket.id);
+                                      setIssueError('');
+                                      try {
+                                        await deleteAppIssue(ticket.id);
+                                        setShopIssues((prev) => prev.filter((x) => x.id !== ticket.id));
+                                        setConfirmDeleteIssueId(null);
+                                        setIssueNotice(
+                                          tr(language, '✓ অভিযোগ টিকেট স্থায়ীভাবে ডিলিট করা হয়েছে।', '✓ Complaint ticket permanently deleted.', '✓ शिकायत टिकट स्थायी रूप से हटा दिया गया।')
+                                        );
+                                      } catch (e: any) {
+                                        setIssueError(e?.message || 'Delete failed');
+                                      } finally {
+                                        setDeletingIssueId(null);
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                                  >
+                                    {deletingIssueId === ticket.id ? '...' : tr(language, 'হ্যাঁ, ডিলিট', 'Confirm', 'हटाएं')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteIssueId(null)}
+                                    className="px-2 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 text-[11px] cursor-pointer"
+                                  >
+                                    {tr(language, 'না', 'No', 'नहीं')}
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteIssueId(ticket.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 dark:bg-red-950/50 text-red-700 dark:text-red-300 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" /> {tr(language, 'ডিলিট', 'Delete', 'हटाएं')}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Order / Address Context */}
+                          {(ticket.orderId || ticket.userPin || ticket.userArea || ticket.userAddress || matchedOrder?.customerAddress) && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                              {ticket.orderId && (
+                                <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-mono font-bold">
+                                  Order ID: {ticket.orderId}
+                                </span>
+                              )}
+                              {ticket.userPin && (
+                                <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono">
+                                  PIN: {ticket.userPin}
+                                </span>
+                              )}
+                              {ticket.userArea && (
+                                <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
+                                  {ticket.userArea}
+                                </span>
+                              )}
+                              {(ticket.userAddress || matchedOrder?.customerAddress) && (
+                                <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
+                                  {ticket.userAddress || matchedOrder?.customerAddress}
+                                </span>
+                              )}
+                              {matchedOrder?.totalAmount ? (
+                                <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-mono font-bold">
+                                  Order Total: ₹{matchedOrder.totalAmount} ({matchedOrder.paymentStatus})
+                                </span>
+                              ) : null}
+                            </div>
+                          )}
+
+                          {/* Subject & Description */}
+                          <div className="space-y-1.5">
+                            <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">{ticket.subject}</h3>
+                            <p className="text-xs text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed bg-slate-50 dark:bg-slate-950/60 p-3 rounded-xl border border-slate-100 dark:border-slate-800">
+                              {ticket.description}
+                            </p>
+                          </div>
+
+                          {/* Full Payment Details & Receipt Box */}
+                          {(ticketUtr ||
+                            ticket.paymentProofUrl ||
+                            (ticket.paymentAmount && ticket.paymentAmount > 0) ||
+                            ticket.paymentDate ||
+                            ticket.paymentTime ||
+                            ticket.payerName ||
+                            ticket.payeeName ||
+                            ticket.receiptStatus ||
+                            ticket.paymentApp ||
+                            ticket.orderId ||
+                            ticket.streamPassId ||
+                            ticket.rawTextSummary) && (
+                            <div className="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 space-y-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
+                                  <CreditCard className="w-4 h-4 text-indigo-700 dark:text-indigo-400" />
+                                  <span>{tr(language, 'পেমেন্ট তথ্য ও সম্পূর্ণ ফর্ম রেকর্ড:', 'Complete Payment & Receipt Details:', 'भुगतान और रसीद का पूरा विवरण:')}</span>
+                                </span>
+                                {ticket.receiptStatus && (
+                                  <span className="text-xs font-bold text-blue-800 dark:text-blue-300 bg-blue-100 dark:bg-blue-950/60 px-2.5 py-0.5 rounded-md border border-blue-200 dark:border-blue-800">
+                                    {tr(language, 'রসিদ স্ট্যাটাস:', 'Receipt Status:', 'रसीद स्थिति:')} {ticket.receiptStatus}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 text-xs">
+                                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900 col-span-2 sm:col-span-2">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">Transaction ID / UTR</p>
+                                    {ticketUtr && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          navigator.clipboard?.writeText(ticketUtr);
+                                          setCopiedIssueUtrId(ticket.id);
+                                          setTimeout(() => setCopiedIssueUtrId(null), 1500);
+                                        }}
+                                        className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                      >
+                                        {copiedIssueUtrId === ticket.id ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                        <span>{copiedIssueUtrId === ticket.id ? tr(language, 'কপি হয়েছে', 'Copied', 'कॉपी हुआ') : tr(language, 'কপি', 'Copy', 'कॉपी')}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                  <p className="font-mono font-bold text-indigo-800 dark:text-indigo-200 select-all break-all mt-0.5">
+                                    {ticketUtr || '—'}
+                                  </p>
+                                </div>
+
+                                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'টাকার পরিমাণ', 'Amount Paid', 'भुगतान राशि')}</p>
+                                  <p className="font-mono font-bold text-slate-900 dark:text-slate-100 mt-0.5">
+                                    {ticket.paymentAmount ? `₹${ticket.paymentAmount}` : '—'}
+                                  </p>
+                                </div>
+
+                                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পেমেন্ট অ্যাপ', 'Payment App', 'पेमेंट ऐप')}</p>
+                                  <p className="font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
+                                    {ticket.paymentApp || '—'}
+                                  </p>
+                                </div>
+
+                                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পেমেন্টের তারিখ', 'Payment Date', 'भुगतान तिथि')}</p>
+                                  <p className="font-mono text-slate-800 dark:text-slate-200 mt-0.5">
+                                    {ticket.paymentDate || '—'}
+                                  </p>
+                                </div>
+
+                                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পেমেন্টের সময়', 'Payment Time', 'भुगतान समय')}</p>
+                                  <p className="font-mono text-slate-800 dark:text-slate-200 mt-0.5">
+                                    {ticket.paymentTime || '—'}
+                                  </p>
+                                </div>
+
+                                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'কে পেমেন্ট করেছে (Paid By)', 'Paid By (Payer)', 'भुगतानकर्ता (Payer)')}</p>
+                                  <p className="font-semibold text-emerald-800 dark:text-emerald-300 break-words mt-0.5">
+                                    {ticket.payerName || '—'}
+                                  </p>
+                                </div>
+
+                                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'কাকে পেমেন্ট হয়েছে (Payee)', 'Paid To (Payee)', 'प्राप्तकर्ता (Payee)')}</p>
+                                  <p className="font-semibold text-indigo-800 dark:text-indigo-300 break-words mt-0.5">
+                                    {ticket.payeeName || '—'}
+                                  </p>
+                                </div>
+
+                                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পেমেন্ট স্ট্যাটাস', 'Payment Status', 'भुगतान स्थिति')}</p>
+                                  <p className="font-bold text-slate-800 dark:text-slate-200 mt-0.5">
+                                    {ticket.receiptStatus || '—'}
+                                  </p>
+                                </div>
+
+                                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'অর্ডার / পাস ID', 'Order / Pass ID', 'ऑर्डर / पास ID')}</p>
+                                  <p className="font-mono font-semibold text-slate-800 dark:text-slate-200 break-all mt-0.5">
+                                    {ticket.orderId || ticket.streamPassId || '—'}
+                                  </p>
+                                </div>
+                              </div>
+
+                              {ticket.rawTextSummary && (
+                                <div className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-indigo-100 dark:border-indigo-900">
+                                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold mb-1">
+                                    {tr(language, 'রসিদ থেকে স্ক্যান করা সম্পূর্ণ বিবরণ:', 'Full Extracted Receipt Text:', 'रसीद से पढ़ा गया पूरा विवरण:')}
+                                  </p>
+                                  <p className="text-[11px] text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
+                                    {ticket.rawTextSummary}
+                                  </p>
+                                </div>
+                              )}
+
+                              {ticket.paymentProofUrl && (
+                                <div className="space-y-1.5 pt-1">
+                                  <p className="text-[11px] font-bold text-indigo-900 dark:text-indigo-300">
+                                    {tr(language, 'কাস্টমারের আপলোড করা পেমেন্ট রসিদ:', 'Customer Uploaded Receipt:', 'ग्राहक द्वारा अपलोड की गई रसीद:')}
+                                  </p>
+                                  <div className="flex items-center gap-3">
+                                    <button
+                                      type="button"
+                                      onClick={() => setViewingProofUrl(ticket.paymentProofUrl || null)}
+                                      className="relative group rounded-xl overflow-hidden border border-indigo-300 dark:border-indigo-700 shadow-sm cursor-pointer"
+                                    >
+                                      <img
+                                        src={ticket.paymentProofUrl}
+                                        alt="Payment receipt proof"
+                                        className="w-32 h-20 object-cover object-top group-hover:scale-105 transition-transform"
+                                      />
+                                      <span className="absolute inset-0 bg-black/40 text-white text-[10px] font-bold flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                                        {tr(language, 'বড় করে দেখুন', 'View Full', 'बड़ा देखें')}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setViewingProofUrl(ticket.paymentProofUrl || null)}
+                                      className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer"
+                                    >
+                                      {tr(language, 'ফুল স্ক্রিন রসিদ দেখুন', 'Open full-size receipt', 'फुल स्क्रीन रसीद देखें')}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Shop Owner Resolution Form (Same Workflow & Auto Email as App Owner) */}
+                          <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="text-xs font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                                <ShieldCheck className="w-4 h-4 text-blue-600" />
+                                <span>{tr(language, 'দোকানদারের সমাধান ও কাস্টমার রেসপন্স:', 'Shop Owner Resolution & Reply:', 'दुकानदार समाधान व ग्राहक को उत्तर:')}</span>
+                              </label>
+                              <div className="flex items-center gap-2">
+                                <span className="text-[11px] font-semibold text-slate-500">{tr(language, 'স্ট্যাটাস:', 'Status:', 'स्थिति:')}</span>
+                                <select
+                                  value={curStatus}
+                                  onChange={(e) =>
+                                    setIssueStatusDraft((prev) => ({
+                                      ...prev,
+                                      [ticket.id]: e.target.value as IssueStatus,
+                                    }))
+                                  }
+                                  className="px-2.5 py-1 text-xs font-bold rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                                >
+                                  <option value="pending">{tr(language, 'অপেক্ষমান (Pending)', 'Pending', 'प्रतीक्षारत')}</option>
+                                  <option value="in_review">{tr(language, 'তদন্ত চলছে (In Review)', 'In Review', 'जांच जारी')}</option>
+                                  <option value="resolved">{tr(language, 'সমাধান হয়েছে (Resolved)', 'Resolved', 'समाधान')}</option>
+                                  <option value="rejected">{tr(language, 'বাতিল (Rejected)', 'Rejected', 'रद्द')}</option>
+                                </select>
+                              </div>
+                            </div>
+
+                            {/* Quick Auto-Fill Buttons */}
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <span className="text-slate-500 font-semibold">{tr(language, 'দ্রুত মেসেজ:', 'Quick Fill:', 'त्वरित संदेश:')}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIssueStatusDraft((prev) => ({ ...prev, [ticket.id]: 'resolved' }));
+                                  setIssueNoteDraft((prev) => ({
+                                    ...prev,
+                                    [ticket.id]: tr(
+                                      language,
+                                      `আপনার পেমেন্ট/অর্ডার (${ticketUtr || ticket.orderId || 'তথ্য'}) সফলভাবে যাচাই করে সমাধান করা হয়েছে। ধন্যবাদ!`,
+                                      `Your payment/order (${ticketUtr || ticket.orderId || 'details'}) has been verified and resolved. Thank you!`,
+                                      `आपका पेमेंट/ऑर्डर (${ticketUtr || ticket.orderId || 'विवरण'}) सत्यापित कर समाधान कर दिया गया है। धन्यवाद!`
+                                    ),
+                                  }));
+                                }}
+                                className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-200 cursor-pointer"
+                              >
+                                ✓ {tr(language, 'যাচাই ও সমাধান', 'Verified & Resolved', 'सत्यापित व हल')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIssueStatusDraft((prev) => ({ ...prev, [ticket.id]: 'in_review' }));
+                                  setIssueNoteDraft((prev) => ({
+                                    ...prev,
+                                    [ticket.id]: tr(
+                                      language,
+                                      'আপনার পেমেন্ট ও অর্ডার তথ্য আমরা যাচাই করছি। খুব শীঘ্রই আপডেট জানানো হবে।',
+                                      'We are checking your payment and order details. We will update you shortly.',
+                                      'हम आपके पेमेंट और ऑर्डर विवरण की जांच कर रहे हैं। जल्द ही अपडेट देंगे।'
+                                    ),
+                                  }));
+                                }}
+                                className="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 hover:bg-blue-200 cursor-pointer"
+                              >
+                                ⏳ {tr(language, 'যাচাই চলছে', 'Checking', 'जांच जारी')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIssueStatusDraft((prev) => ({ ...prev, [ticket.id]: 'rejected' }));
+                                  setIssueNoteDraft((prev) => ({
+                                    ...prev,
+                                    [ticket.id]: tr(
+                                      language,
+                                      'আপনার দেওয়া Transaction ID / UTR-এর সাথে আমাদের অ্যাকাউন্টে পেমেন্ট মেলেনি। অনুগ্রহ করে সঠিক রসিদসহ আবার জানান।',
+                                      'The provided Transaction ID / UTR did not match any payment received. Please verify and resubmit valid proof.',
+                                      'दिया गया Transaction ID / UTR हमारे खाते से मेल नहीं खाया। कृपया सही रसीद दें।'
+                                    ),
+                                  }));
+                                }}
+                                className="px-2 py-0.5 rounded bg-red-100 dark:bg-red-950/60 text-red-800 dark:text-red-300 hover:bg-red-200 cursor-pointer"
+                              >
+                                ⚠ {tr(language, 'ভুল UTR / বাতিল', 'Invalid UTR / Reject', 'गलत UTR / रद्द')}
+                              </button>
+                            </div>
+
+                            <textarea
+                              rows={3}
+                              value={curNote}
+                              onChange={(e) =>
+                                setIssueNoteDraft((prev) => ({ ...prev, [ticket.id]: e.target.value }))
+                              }
+                              placeholder={tr(
+                                language,
+                                'কাস্টমারকে সমাধানের উত্তর লিখুন (সেভ করলে কাস্টমারের অ্যাকাউন্ট ও Gmail-এ ইমেইল যাবে)...',
+                                'Write reply for customer (updates their Account & sends Gmail email)...',
+                                'ग्राहक को समाधान लिखें (खाते और Gmail पर जाएगा)...'
+                              )}
+                              className="w-full px-3.5 py-2 text-xs rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700"
+                            />
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              {ticket.resolvedAt ? (
+                                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {tr(language, 'সর্বশেষ আপডেট:', 'Last updated:', 'अंतिम अपडेट:')} {new Date(ticket.resolvedAt).toLocaleString()}
+                                </span>
+                              ) : (
+                                <span className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                                  ● {tr(language, 'এখনো উত্তর দেওয়া হয়নি', 'No reply sent yet', 'अभी तक उत्तर नहीं दिया गया')}
+                                </span>
+                              )}
+
+                              <button
+                                type="button"
+                                disabled={updatingIssueId === ticket.id}
+                                onClick={async () => {
+                                  setUpdatingIssueId(ticket.id);
+                                  setIssueNotice('');
+                                  setIssueError('');
+                                  try {
+                                    const res = await updateAppIssueStatus(ticket.id, curStatus, curNote, true);
+                                    setShopIssues((prev) =>
+                                      prev.map((x) =>
+                                        x.id === ticket.id
+                                          ? { ...x, status: curStatus, resolutionNote: curNote, resolvedAt: new Date().toISOString() }
+                                          : x
+                                      )
+                                    );
+                                    setIssueNotice(
+                                      res.emailSent
+                                        ? tr(language, '✓ স্ট্যাটাস সেভ হয়েছে এবং কাস্টমারের Gmail-এ ইমেইল পাঠানো হয়েছে!', '✓ Status saved & emailed to customer Gmail!', '✓ स्थिति सेव होकर ग्राहक के Gmail पर भेजी गई!')
+                                        : tr(language, '✓ স্ট্যাটাস ও উত্তর সেভ হয়েছে (কাস্টমারের অ্যাকাউন্টে দেখা যাবে)।', '✓ Status & reply saved to customer ticket tracker.', '✓ स्थिति और उत्तर सेव हो गया।')
+                                    );
+                                  } catch (err: any) {
+                                    setIssueError(err?.message || 'Failed to update complaint');
+                                  } finally {
+                                    setUpdatingIssueId(null);
+                                  }
+                                }}
+                                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-bold rounded-xl cursor-pointer shrink-0"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                <span>
+                                  {updatingIssueId === ticket.id
+                                    ? tr(language, 'আপডেট হচ্ছে...', 'Saving...', 'सेव हो रहा है...')
+                                    : tr(language, 'স্ট্যাটাস সেভ ও উত্তর পাঠান', 'Save Status & Send Reply', 'स्थिति सेव करें व उत्तर भेजें')}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {viewingProofUrl && (
+                  <div
+                    className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 backdrop-blur-sm"
+                    onClick={() => setViewingProofUrl(null)}
+                  >
+                    <div
+                      className="relative max-w-3xl max-h-[90vh] bg-slate-900 rounded-2xl overflow-hidden p-2 border border-slate-700"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setViewingProofUrl(null)}
+                        className="absolute top-3 right-3 z-10 p-2 rounded-full bg-black/60 text-white hover:bg-black cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                      <img src={viewingProofUrl} alt="Payment proof" className="max-h-[82vh] w-auto mx-auto object-contain rounded-lg" />
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Tab 7: Policies */}
           {activeTab === 'policies' && (

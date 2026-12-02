@@ -67,19 +67,29 @@ export function isValidUpiUtrFormat(rawInput: string): boolean {
   // Reject pure ascending/descending digit runs like 123456789012 or 987654321098
   if (isSequentialDigits(upper)) return false;
 
-  // Standard 12-digit to 20-digit NPCI UTR / RRN / Paytm Ref
-  if (/^[0-9]{12,20}$/.test(upper)) {
+  // Standard 12-digit to 22-digit NPCI UTR / RRN / Paytm Ref
+  if (/^[0-9]{12,22}$/.test(upper)) {
     return true;
   }
 
-  // PhonePe transaction ID format (e.g. T240512143210987654321)
-  if (/^T[0-9]{16,26}$/.test(upper)) {
+  // PhonePe / Bank alphanumeric transaction IDs (e.g. T240512143210987654321, P..., NX..., OM...)
+  if (/^[A-Z]{1,4}[0-9]{10,26}$/.test(upper)) {
     return true;
   }
 
-  // Google Pay / BHIM / Bank UPI Ref (must contain at least 8 digits and valid alphanumeric chars)
+  // Razorpay payment IDs (pay_...)
+  if (/^PAY_[A-Z0-9]{10,24}$/.test(upper)) {
+    return true;
+  }
+
+  // Google Pay Google Transaction IDs (CICAg...)
+  if (/^CIC[A-Z0-9_-]{8,30}$/.test(upper)) {
+    return true;
+  }
+
+  // General UPI / Bank Ref (alphanumeric with at least 4 digits and 4 distinct chars)
   const digitCount = (upper.match(/[0-9]/g) || []).length;
-  if (/^[A-Z0-9_-]{12,30}$/.test(upper) && digitCount >= 8) {
+  if (/^[A-Z0-9_-]{12,34}$/.test(upper) && digitCount >= 4) {
     return true;
   }
 
@@ -99,9 +109,9 @@ export function validateUpiUtr(
       normalized: '',
       error: tr(
         language,
-        'অনুগ্রহ করে পেমেন্ট অ্যাপের সঠিক ১২-সংখ্যার UTR / Transaction ID লিখুন। সঠিক UTR না দিলে কোড পাওয়া যাবে না।',
-        'Please enter a valid 12-digit UTR / UPI Transaction ID from your payment app. Unlock code cannot be issued without a valid UTR.',
-        'कृपया अपने पेमेंट ऐप का सही 12-अंकों का UTR / Transaction ID दर्ज करें। सही UTR के बिना कोड नहीं मिलेगा।'
+        'অনুগ্রহ করে আপনার পেমেন্ট অ্যাপের সঠিক Transaction ID / UTR নম্বর লিখুন। সঠিক Transaction ID / UTR ছাড়া পেমেন্ট যাচাই করা যাবে না।',
+        'Please enter a valid Transaction ID / UTR number from your payment app. Payment cannot be verified without a valid Transaction ID / UTR.',
+        'कृपया अपने पेमेंट ऐप का सही Transaction ID / UTR नंबर दर्ज करें। सही Transaction ID / UTR के बिना पेमेंट सत्यापित नहीं होगा।'
       ),
     };
   }
@@ -112,9 +122,9 @@ export function validateUpiUtr(
       normalized: cleaned,
       error: tr(
         language,
-        'ভুল বা নকল UTR নম্বর! PhonePe / Google Pay / Paytm-এর আসল ১২-সংখ্যার UTR বা Transaction ID লিখুন (সঠিক UTR ছাড়া কোড মিলবে না)।',
-        'Invalid or dummy UTR! Enter a real 12-digit NPCI UTR or valid PhonePe / Google Pay Transaction ID.',
-        'गलत या नकली UTR नंबर! PhonePe / Google Pay / Paytm से असली 12-अंकों का UTR या Transaction ID दर्ज करें।'
+        'সঠিক Transaction ID / UTR নম্বর দিন! আপনার UPI পেমেন্ট অ্যাপ (GPay, Paytm, PhonePe, BHIM ইত্যাদি) থেকে আসল ১২+ অক্ষরের Transaction ID / UTR লিখুন।',
+        'Invalid or dummy Transaction ID / UTR! Enter the real Transaction ID / UTR (12+ chars) from your UPI payment app.',
+        'गलत या नकली Transaction ID / UTR! अपने UPI पेमेंट ऐप से असली Transaction ID / UTR (12+ अक्षर) दर्ज करें।'
       ),
     };
   }

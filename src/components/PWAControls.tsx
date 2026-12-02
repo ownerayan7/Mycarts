@@ -170,19 +170,9 @@ export const PWAInstallButton: React.FC<{
             </div>
             <ol className="space-y-2 text-xs text-slate-700 dark:text-slate-300 list-decimal pl-4">
               <li>
-                {language === 'bn' ? (
-                  <>
-                    নিচের Share আইকন (<Share className="w-3.5 h-3.5 inline text-blue-700 dark:text-blue-400" />) ট্যাপ করুন
-                  </>
-                ) : language === 'hi' ? (
-                  <>
-                    Safari में Share बटन (<Share className="w-3.5 h-3.5 inline text-blue-700 dark:text-blue-400" />) पर टैप करें
-                  </>
-                ) : (
-                  <>
-                    Tap the Share button (<Share className="w-3.5 h-3.5 inline text-blue-700 dark:text-blue-400" />) in Safari
-                  </>
-                )}
+                {tr(language, 'নিচের Share আইকন (', 'Tap the Share button (', 'Safari में Share बटन (')}
+                <Share className="w-3.5 h-3.5 inline text-blue-700 dark:text-blue-400" />
+                {tr(language, ') ট্যাপ করুন', ') in Safari', ') पर टैप करें')}
               </li>
               <li>
                 {tr(

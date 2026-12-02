@@ -23,6 +23,17 @@ export interface NotifyPaymentEventInput {
   planDuration?: string;
   expiresAt?: string;
   accessCode?: string;
+  statusMessage?: string;
+  customStatusBadge?: string;
+  orderId?: string;
+  shopName?: string;
+  orderItems?: Array<{ name: string; quantity: number; price: number }>;
+  subtotal?: number;
+  deliveryFee?: number;
+  deliveryType?: string;
+  deliveryAddress?: string;
+  refundAmount?: number;
+  refundRef?: string;
 }
 
 function getCategoryLabel(language: Language, category: PaymentEventCategory): string {
@@ -71,74 +82,89 @@ export function getValidityDisplayText(
 }
 
 function buildStatusSummary(input: NotifyPaymentEventInput): { badge: string; message: string } {
+  if (input.customStatusBadge && input.statusMessage) {
+    return { badge: input.customStatusBadge, message: input.statusMessage };
+  }
   const { language, paymentStatus, approvalPendingFrom, category } = input;
   if (paymentStatus === 'paid' || paymentStatus === 'approved') {
     if (category === 'stream_pass') {
       return {
-        badge: tr(language, 'সফল ও অ্যাক্টিভ', 'Paid & Active', 'सफल एवं सक्रिय'),
-        message: tr(
-          language,
-          'আপনার পেমেন্ট সফল হয়েছে এবং স্ট্রিম পাস অ্যাক্টিভ হয়ে গেছে।',
-          'Your payment succeeded and your stream pass is now active.',
-          'आपका पेमेंट सफल रहा और स्ट्रीम पास सक्रिय हो गया है।'
-        ),
+        badge: input.customStatusBadge || tr(language, 'সফল ও অ্যাক্টিভ', 'Paid & Active', 'सफल एवं सक्रिय'),
+        message:
+          input.statusMessage ||
+          tr(
+            language,
+            'আপনার পেমেন্ট সফল হয়েছে এবং স্ট্রিম পাস অ্যাক্টিভ হয়ে গেছে।',
+            'Your payment succeeded and your stream pass is now active.',
+            'आपका पेमेंट सफल रहा और स्ट्रीम पास सक्रिय हो गया है।'
+          ),
       };
     }
     return {
-      badge: tr(language, 'পেমেন্ট সফল', 'Payment Successful', 'पेमेंट सफल'),
-      message: tr(
-        language,
-        'আপনার পেমেন্ট সফলভাবে সম্পন্ন হয়েছে। বিস্তারিত নিচে দেখুন।',
-        'Your payment has been completed successfully. See full details below.',
-        'आपका पेमेंट सफलतापूर्वक पूरा हो गया है। पूरा विवरण नीचे देखें।'
-      ),
+      badge: input.customStatusBadge || tr(language, 'পেমেন্ট সফল', 'Payment Successful', 'पेमेंट सफल'),
+      message:
+        input.statusMessage ||
+        tr(
+          language,
+          'আপনার পেমেন্ট সফলভাবে সম্পন্ন হয়েছে। বিস্তারিত নিচে দেখুন।',
+          'Your payment has been completed successfully. See full details below.',
+          'आपका पेमेंट सफलतापूर्वक पूरा हो गया है। पूरा विवरण नीचे देखें।'
+        ),
     };
   }
 
   if (paymentStatus === 'rejected') {
     return {
-      badge: tr(language, 'বাতিল / প্রত্যাখ্যাত', 'Rejected', 'अस्वीकृत'),
-      message: tr(
-        language,
-        'আপনার পেমেন্ট যাচাইয়ে অনুমোদিত হয়নি। অনুগ্রহ করে সঠিক UTR সহ পুনরায় চেষ্টা করুন।',
-        'Your payment verification was rejected. Please retry with a valid UTR.',
-        'आपका पेमेंट सत्यापन में अस्वीकृत हुआ। कृपया सही UTR के साथ फिर प्रयास करें।'
-      ),
+      badge: input.customStatusBadge || tr(language, 'বাতিল / প্রত্যাখ্যাত', 'Rejected', 'अस्वीकृत'),
+      message:
+        input.statusMessage ||
+        tr(
+          language,
+          'আপনার পেমেন্ট যাচাইয়ে অনুমোদিত হয়নি। অনুগ্রহ করে সঠিক UTR সহ পুনরায় চেষ্টা করুন।',
+          'Your payment verification was rejected. Please retry with a valid UTR.',
+          'आपका पेमेंट सत्यापन में अस्वीकृत हुआ। कृपया सही UTR के साथ फिर प्रयास करें।'
+        ),
     };
   }
 
   if (approvalPendingFrom === 'shop_owner') {
     return {
-      badge: tr(language, 'দোকানদারের চেকিং বাকি', 'Pending Shop Owner Check', 'दुकानदार की जांच बाकी'),
-      message: tr(
-        language,
-        'পেমেন্ট সাবমিট হয়েছে। দোকানদার পেমেন্ট স্ট্যাটাস চেক করে কনফার্ম করলে আপনার Gmail-এ আপডেট যাবে।',
-        'Payment details submitted. Once the Shop Owner verifies and marks it Paid, a confirmation will be sent to your Gmail.',
-        'पेमेंट विवरण सबमिट हो गया है। दुकानदार द्वारा जांच के बाद Paid करते ही आपके Gmail पर अपडेट जाएगा।'
-      ),
+      badge: input.customStatusBadge || tr(language, 'দোকানদারের চেকিং বাকি', 'Pending Shop Owner Check', 'दुकानदार की जांच बाकी'),
+      message:
+        input.statusMessage ||
+        tr(
+          language,
+          'পেমেন্ট সাবমিট হয়েছে। দোকানদার পেমেন্ট স্ট্যাটাস চেক করে কনফার্ম করলে আপনার Gmail-এ আপডেট যাবে।',
+          'Payment details submitted. Once the Shop Owner verifies and marks it Paid, a confirmation will be sent to your Gmail.',
+          'पेमेंट विवरण सबमिट हो गया है। दुकानदार द्वारा जांच के बाद Paid करते ही आपके Gmail पर अपडेट जाएगा।'
+        ),
     };
   }
 
   if (approvalPendingFrom === 'app_owner') {
     return {
-      badge: tr(language, 'App Owner চেকিং বাকি', 'Pending App Owner Approval', 'App Owner की जांच बाकी'),
-      message: tr(
-        language,
-        'আপনার UTR জমা হয়েছে। App Owner পেমেন্ট চেক করে Approve করলেই আনলক হয়ে যাবে ও Gmail-এ মেসেজ যাবে।',
-        'Your UTR has been submitted. Once the App Owner checks and approves it, access unlocks and your Gmail will be notified.',
-        'आपका UTR जमा हो गया है। App Owner द्वारा जांच कर Approve करते ही एक्सेस खुलेगा और Gmail पर सूचना जाएगी।'
-      ),
+      badge: input.customStatusBadge || tr(language, 'App Owner চেকিং বাকি', 'Pending App Owner Approval', 'App Owner की जांच बाकी'),
+      message:
+        input.statusMessage ||
+        tr(
+          language,
+          'আপনার UTR জমা হয়েছে। App Owner পেমেন্ট চেক করে Approve করলেই আনলক হয়ে যাবে ও Gmail-এ মেসেজ যাবে।',
+          'Your UTR has been submitted. Once the App Owner checks and approves it, access unlocks and your Gmail will be notified.',
+          'आपका UTR जमा हो गया है। App Owner द्वारा जांच कर Approve करते ही एक्सेस खुलेगा और Gmail पर सूचना जाएगी।'
+        ),
     };
   }
 
   return {
-    badge: tr(language, 'পেমেন্ট বাকি (Pending)', 'Payment Pending', 'पेमेंट बाकी (Pending)'),
-    message: tr(
-      language,
-      'অর্ডার তৈরি হয়েছে। পেমেন্ট বাকি রয়েছে — আপনি অর্ডার/ক্যাশ অন ডেলিভারিতে পেমেন্ট করতে পারবেন।',
-      'Your order is created with payment pending. You can pay online or on delivery.',
-      'आपका ऑर्डर बन गया है और पेमेंट बाकी है। आप ऑनलाइन या डिलीवरी पर भुगतान कर सकते हैं।'
-    ),
+    badge: input.customStatusBadge || tr(language, 'পেমেন্ট বাকি (Pending)', 'Payment Pending', 'पेमेंट बाकी (Pending)'),
+    message:
+      input.statusMessage ||
+      tr(
+        language,
+        'অর্ডার তৈরি হয়েছে। পেমেন্ট বাকি রয়েছে — আপনি অর্ডার/ক্যাশ অন ডেলিভারিতে পেমেন্ট করতে পারবেন।',
+        'Your order is created with payment pending. You can pay online or on delivery.',
+        'आपका ऑर्डर बन गया है और पेमेंट बाकी है। आप ऑनलाइन या डिलीवरी पर भुगतान कर सकते हैं।'
+      ),
   };
 }
 
@@ -185,6 +211,15 @@ export async function notifyPaymentEvent(input: NotifyPaymentEventInput): Promis
           statusMessage: message,
           validityLabel,
           accessCode: input.accessCode || '',
+          orderId: input.orderId || '',
+          shopName: input.shopName || '',
+          orderItems: input.orderItems || [],
+          subtotal: input.subtotal,
+          deliveryFee: input.deliveryFee,
+          deliveryType: input.deliveryType || '',
+          deliveryAddress: input.deliveryAddress || '',
+          refundAmount: input.refundAmount,
+          refundRef: input.refundRef || '',
         }),
       });
       emailSent = Boolean(emailResp?.emailSent);
@@ -194,18 +229,18 @@ export async function notifyPaymentEvent(input: NotifyPaymentEventInput): Promis
     }
   }
 
-  return createPaymentNotificationFirestore({
+  const createdNotif = await createPaymentNotificationFirestore({
     recipientUid: input.recipientUid,
     recipientEmail,
     recipientName: input.recipientName || 'Customer',
     category: input.category,
-    itemTitle: input.itemTitle,
+    itemTitle: input.itemTitle.slice(0, 240),
     originalAmount: Number(input.originalAmount || 0),
     discountAmount,
-    couponCode: input.couponCode || undefined,
+    couponCode: input.couponCode ? input.couponCode.slice(0, 64) : undefined,
     amountPaid: Number(input.amountPaid || 0),
-    paymentMethod: input.paymentMethod,
-    paymentRef: input.paymentRef || '-',
+    paymentMethod: input.paymentMethod.slice(0, 64),
+    paymentRef: (input.paymentRef || '-').slice(0, 200),
     paymentStatus: input.paymentStatus,
     approvalPendingFrom: input.approvalPendingFrom || 'none',
     durationDays: input.durationDays,
@@ -216,4 +251,17 @@ export async function notifyPaymentEvent(input: NotifyPaymentEventInput): Promis
     emailProvider: emailProvider || undefined,
     statusMessage: message,
   });
+
+  return {
+    ...createdNotif,
+    orderId: input.orderId,
+    shopName: input.shopName,
+    orderItems: input.orderItems,
+    subtotal: input.subtotal,
+    deliveryFee: input.deliveryFee,
+    deliveryType: input.deliveryType,
+    deliveryAddress: input.deliveryAddress,
+    refundAmount: input.refundAmount,
+    refundRef: input.refundRef,
+  };
 }

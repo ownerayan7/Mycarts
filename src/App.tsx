@@ -117,6 +117,12 @@ export default function App() {
     return 'bn';
   });
 
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = language;
+    }
+  }, [language]);
+
   const handleLanguageChange = useCallback((nextLang: Language) => {
     setLanguage(nextLang);
     try {
@@ -984,7 +990,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setMobileMenuOpen((v) => !v)}
-                  aria-label="Menu"
+                  aria-label={tr(language, 'মেনু', 'Menu', 'मेनू')}
                   className="md:hidden p-2 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg min-w-[38px] min-h-[38px] flex items-center justify-center cursor-pointer"
                 >
                   {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
@@ -1163,6 +1169,7 @@ export default function App() {
                 products={activeShopProducts}
                 offers={activeShopOffers}
                 coupons={activeShopCoupons}
+                couponsEnabled={config.couponsEnabled !== false}
                 reviews={activeShopReviews}
                 cartItems={cartItems}
                 orders={myOrders}
@@ -1221,6 +1228,7 @@ export default function App() {
                 streamSubs={myStreamSubs}
                 config={config}
                 coupons={allCoupons}
+                shops={allShops}
                 paymentNotifications={paymentNotifications}
                 onMarkNotificationRead={(id) => void markPaymentNotificationReadFirestore(id)}
                 onToggleSave={(itemType, itemId, shopId) =>
@@ -1303,7 +1311,7 @@ export default function App() {
 
           {/* Flipkart-style Sticky Mobile Bottom Navigation Bar */}
           <nav
-            aria-label="Mobile Navigation"
+            aria-label={tr(language, 'মোবাইল নেভিগেশন', 'Mobile Navigation', 'मोबाइल नेविगेशन')}
             className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 shadow-[0_-4px_16px_rgba(15,23,42,0.06)]"
           >
             <button
@@ -1405,6 +1413,7 @@ export default function App() {
             product={selectedModalProduct}
             shop={selectedModalProduct ? shopMap.get(selectedModalProduct.shopId) : undefined}
             coupons={allCoupons}
+            couponsEnabled={config.couponsEnabled !== false}
             reviews={allReviews}
             language={language}
             isSaved={

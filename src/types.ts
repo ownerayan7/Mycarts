@@ -109,6 +109,8 @@ export interface AppConfig {
   envConfigured: boolean;
   medicineEnabled: boolean;
   requireStreamUtrApproval?: boolean;
+  couponsEnabled?: boolean;
+  streamCouponsEnabled?: boolean;
   appVersion?: string;
   appBuildId?: string;
   appClientHash?: string;
@@ -161,6 +163,8 @@ export interface Shop {
   onboardingBy: string;
   ownerEmail?: string;
   approvalStatus: 'pending' | 'approved' | 'suspended';
+  couponsEnabled?: boolean;
+  showCouponsPublicly?: boolean;
   createdAt: string;
 }
 
@@ -484,6 +488,15 @@ export interface PaymentNotification {
   emailSent?: boolean;
   emailProvider?: string;
   statusMessage?: string;
+  orderId?: string;
+  shopName?: string;
+  orderItems?: Array<{ name: string; quantity: number; price: number }>;
+  subtotal?: number;
+  deliveryFee?: number;
+  deliveryType?: string;
+  deliveryAddress?: string;
+  refundAmount?: number;
+  refundRef?: string;
   read: boolean;
   createdAt: string;
 }
@@ -510,6 +523,12 @@ export interface AppIssueTicket {
   userEmail: string;
   userMobile?: string;
   userRole: UserRole;
+  targetRole?: 'app_owner' | 'shop_owner';
+  shopId?: string;
+  shopName?: string;
+  userPin?: string;
+  userArea?: string;
+  userAddress?: string;
   category: IssueCategory;
   subject: string;
   description: string;
@@ -521,13 +540,19 @@ export interface AppIssueTicket {
   utr?: string;
   paymentAmount?: number;
   paymentDate?: string;
+  paymentTime?: string;
   paymentApp?: string;
+  payeeName?: string;
+  payerName?: string;
+  receiptStatus?: string;
   orderId?: string;
   streamPassId?: string;
+  rawTextSummary?: string;
   resolutionNote?: string;
   resolvedAt?: string;
   resolvedBy?: string;
   resolvedByEmail?: string;
   adminReplyEmailSent?: boolean;
+  emailSent?: boolean;
 }
 

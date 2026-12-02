@@ -6,7 +6,7 @@ import {
   PolicyGuideContent,
   type PolicySectionId,
 } from './PolicyGuideContent';
-import { Shield, RotateCcw, IndianRupee, AlertTriangle, Info, X } from 'lucide-react';
+import { Shield, RotateCcw, IndianRupee, AlertTriangle, Info, X, HelpCircle } from 'lucide-react';
 
 interface AppFooterProps {
   language: Language;
@@ -48,6 +48,11 @@ export const AppFooter: React.FC<AppFooterProps> = ({ language, hasMobileBottomN
       label: tr(language, 'আমাদের সম্পর্কে ও যোগাযোগ', 'About Us & Contact', 'हमारे बारे में'),
       icon: Info,
     },
+    {
+      id: 'issue',
+      label: tr(language, 'অভিযোগ নীতি', 'Issue Policy', 'शिकायत नीति'),
+      icon: HelpCircle,
+    },
   ];
 
   return (
@@ -87,14 +92,15 @@ export const AppFooter: React.FC<AppFooterProps> = ({ language, hasMobileBottomN
           <div className="flex flex-col items-center lg:items-end gap-1.5 text-center lg:text-right w-full lg:w-auto min-w-0 pt-2 lg:pt-0 border-t border-slate-100 dark:border-slate-800 lg:border-t-0">
             <p className="font-semibold text-slate-700 dark:text-slate-300 leading-snug">
               {tr(language, 'অ্যাপ হেডকোয়ার্টার:', 'App Headquarter:', 'ऐप मुख्यालय:')}{' '}
-              <span className="font-mono text-teal-700 dark:text-teal-400 font-bold">721641</span>, West Bengal
+              <span className="font-mono text-teal-700 dark:text-teal-400 font-bold">721641</span>,{' '}
+              {tr(language, 'পশ্চিমবঙ্গ', 'West Bengal', 'पश्चिम बंगाल')}
             </p>
             <div className="flex flex-wrap items-center justify-center lg:justify-end gap-x-2 gap-y-1 text-[11px] font-medium text-slate-600 dark:text-slate-400">
               <a
                 href={`tel:+91${MCART_SUPPORT.phone}`}
                 className="hover:underline whitespace-nowrap"
               >
-                {tr(language, 'Contact No:', 'Contact No:', 'संपर्क नंबर:')}{' '}
+                {tr(language, 'যোগাযোগ নম্বর:', 'Contact No:', 'संपर्क नंबर:')}{' '}
                 <span className="font-mono font-bold text-slate-800 dark:text-slate-200">{MCART_SUPPORT.phone}</span>
               </a>
               <span aria-hidden="true" className="text-slate-300 dark:text-slate-700 select-none">
@@ -110,7 +116,7 @@ export const AppFooter: React.FC<AppFooterProps> = ({ language, hasMobileBottomN
                 ·
               </span>
               <span className="w-full sm:w-auto">
-                Powered by{' '}
+                {tr(language, 'পরিচালনায়', 'Powered by', 'द्वारा संचालित')}{' '}
                 <a
                   href={MCART_SUPPORT.instagramUrl}
                   target="_blank"
@@ -168,7 +174,7 @@ export const AppFooter: React.FC<AppFooterProps> = ({ language, hasMobileBottomN
               <span className="text-center sm:text-left leading-relaxed">
                 © {new Date().getFullYear()} Mycarts ·{' '}
                 {tr(language, 'অ্যাপ হেডকোয়ার্টার:', 'App Headquarter:', 'ऐप मुख्यालय:')}{' '}
-                721641, West Bengal · {tr(language, 'পরিচালনায়', 'Powered by', 'द्वारा संचालित')}{' '}
+                721641, {tr(language, 'পশ্চিমবঙ্গ', 'West Bengal', 'पश्चिम बंगाल')} · {tr(language, 'পরিচালনায়', 'Powered by', 'द्वारा संचालित')}{' '}
                 <a
                   href={MCART_SUPPORT.instagramUrl}
                   target="_blank"

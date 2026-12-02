@@ -20,6 +20,7 @@ interface ProductDetailModalProps {
   product: ProductWithShop | null;
   shop?: Shop;
   coupons?: Coupon[];
+  couponsEnabled?: boolean;
   reviews: Review[];
   language: Language;
   isSaved: boolean;
@@ -33,6 +34,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   product,
   shop,
   coupons = [],
+  couponsEnabled = true,
   reviews,
   language,
   isSaved,
@@ -65,8 +67,9 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
       ? Math.round(((product.mrp - product.price) / product.mrp) * 100)
       : 0;
 
+  const isCouponsEnabled = couponsEnabled && shop?.couponsEnabled !== false;
   const subtotal = product.price * qty;
-  const liveCouponEval = appliedCouponCode
+  const liveCouponEval = isCouponsEnabled && appliedCouponCode
     ? evaluateCouponForOrder(
         coupons,
         appliedCouponCode,
@@ -82,6 +85,18 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
 
   const handleApplyCoupon = () => {
     setCouponError('');
+    if (!isCouponsEnabled) {
+      setAppliedCouponCode('');
+      setCouponError(
+        tr(
+          language,
+          'বর্তমানে কুপন কোড সিস্টেম বন্ধ রয়েছে।',
+          'Coupon code system is currently disabled.',
+          'कूपन कोड सिस्टम वर्तमान में बंद है।'
+        )
+      );
+      return;
+    }
     const res = evaluateCouponForOrder(
       coupons,
       couponInput,
@@ -237,7 +252,16 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 <TicketPercent className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
                 <span>{tr(language, 'আপনার কাছে কি কোনো কুপন কোড আছে?', 'Have you any coupon code?', 'क्या आपके पास कोई कूपन कोड है?')}</span>
               </p>
-              {activeCoupon ? (
+              {!isCouponsEnabled ? (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 italic">
+                  {tr(
+                    language,
+                    'এই দোকানে বর্তমানে কুপন কোড ব্যবহার বন্ধ রয়েছে।',
+                    'Coupon codes are currently paused for this shop.',
+                    'इस दुकान पर कूपन कोड वर्तमान में बंद हैं।'
+                  )}
+                </p>
+              ) : activeCoupon ? (
                 <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200">
                   <span className="font-mono font-bold">
                     {activeCoupon.code} · ₹{subtotal} → ₹{activeFinalPrice} (−₹{activeDiscount})
@@ -275,8 +299,8 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   </button>
                 </div>
               )}
-              {couponError && <p className="text-[11px] text-red-600 dark:text-red-400">{couponError}</p>}
-              {liveCouponEval && !liveCouponEval.ok && appliedCouponCode && (
+              {isCouponsEnabled && couponError && <p className="text-[11px] text-red-600 dark:text-red-400">{couponError}</p>}
+              {isCouponsEnabled && liveCouponEval && !liveCouponEval.ok && appliedCouponCode && (
                 <p className="text-[11px] text-amber-700 dark:text-amber-300">{liveCouponEval.error}</p>
               )}
             </div>

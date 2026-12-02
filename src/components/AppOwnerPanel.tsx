@@ -39,6 +39,7 @@ import {
   updateUserRoleOrPinAdminFirestore,
   fetchAppIssues,
   updateAppIssueStatus,
+  deleteAppIssue,
 } from '../services/firestoreDb';
 import {
   configureServerEmail,
@@ -46,6 +47,7 @@ import {
   fetchRazorpayKeyStatus,
   fetchServerGatewayStatus,
   getServerEmailStatus,
+  sendTestServerEmail,
   testRazorpayCredentials,
   type RazorpayKeyMethodsStatus,
 } from '../utils/razorpayCheckout';
@@ -116,6 +118,8 @@ import {
   Clock,
   Search,
   Send,
+  Copy,
+  Check,
 } from 'lucide-react';
 
 interface AppOwnerPanelProps {
@@ -182,6 +186,11 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
   const [issueNotice, setIssueNotice] = useState('');
   const [issueError, setIssueError] = useState('');
   const [viewingProofUrl, setViewingProofUrl] = useState<string | null>(null);
+  const [confirmDeleteIssueId, setConfirmDeleteIssueId] = useState<string | null>(null);
+  const [deletingIssueId, setDeletingIssueId] = useState<string | null>(null);
+  const [copiedIssueUtrId, setCopiedIssueUtrId] = useState<string | null>(null);
+  const [confirmDeleteSubId, setConfirmDeleteSubId] = useState<string | null>(null);
+  const [deletingSubId, setDeletingSubId] = useState<string | null>(null);
 
   // Admin Users & Role Invites (for Employees tab)
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
@@ -233,15 +242,28 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
   const [razorpayKeySecret, setRazorpayKeySecret] = useState('');
   const [showRzpSecret, setShowRzpSecret] = useState(false);
   const [serverSecretActive, setServerSecretActive] = useState(false);
-  const [smtpUser, setSmtpUser] = useState('');
-  const [smtpPass, setSmtpPass] = useState('');
-  const [showSmtpPass, setShowSmtpPass] = useState(false);
-  const [emailStatus, setEmailStatus] = useState<{ configured: boolean; provider: string; senderEmail: string | null }>({
+  const [smtpUser, setSmtpUser] = useState('ownerayan7@gmail.com');
+  const [resendKeyInput, setResendKeyInput] = useState('');
+  const [showResendKey, setShowResendKey] = useState(false);
+  const [emailStatus, setEmailStatus] = useState<{
+    configured: boolean;
+    provider: string;
+    hasSmtp?: boolean;
+    senderEmail: string | null;
+    hasResendKey?: boolean;
+    resendKeyMasked?: string | null;
+    needsResendKey?: boolean;
+  }>({
     configured: false,
     provider: 'none',
+    hasSmtp: false,
     senderEmail: null,
+    hasResendKey: false,
+    resendKeyMasked: null,
+    needsResendKey: false,
   });
   const [smtpSaving, setSmtpSaving] = useState(false);
+  const [testingEmail, setTestingEmail] = useState(false);
   const [smtpNotice, setSmtpNotice] = useState('');
   const [smtpError, setSmtpError] = useState('');
   const [ownerUpiId, setOwnerUpiId] = useState(config.ownerUpiId || 'mycarts.owner@okicici');
@@ -379,13 +401,22 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
       .then((st) => setServerSecretActive(Boolean(st.appOwnerSecretConfigured)))
       .catch(() => {});
     getServerEmailStatus()
-      .then((es) =>
+      .then((es) => {
+        const cleanSender =
+          es.senderEmail && !/trinamool/i.test(es.senderEmail)
+            ? es.senderEmail
+            : 'ownerayan7@gmail.com';
         setEmailStatus({
           configured: Boolean(es.configured),
           provider: es.provider || 'none',
-          senderEmail: es.senderEmail || null,
-        })
-      )
+          hasSmtp: Boolean(es.hasSmtp),
+          senderEmail: cleanSender,
+          hasResendKey: Boolean(es.hasResendKey),
+          resendKeyMasked: es.resendKeyMasked || null,
+          needsResendKey: Boolean(es.needsResendKey),
+        });
+        setSmtpUser(cleanSender);
+      })
       .catch(() => {});
   }, [isAuthorized]);
 
@@ -407,7 +438,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
   };
 
   useEffect(() => {
-    if (isAuthorized && tab === 'employees') {
+    if (isAuthorized && (tab === 'employees' || tab === 'issues') && allUsers.length === 0) {
       void loadDirectory();
     }
   }, [isAuthorized, tab]);
@@ -444,15 +475,26 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
       const target = issues.find((i) => i.id === issueId);
       const newStatus = resolutionStatusInput[issueId] || target?.status || 'resolved';
       const note = resolutionNoteInput[issueId] ?? target?.resolutionNote ?? '';
-      await updateAppIssueStatus(issueId, newStatus, note, true);
-      setIssueNotice(
-        tr(
-          language,
-          `✓ সমস্যা সমাধান সফল হয়েছে এবং ${target?.userEmail || 'কাস্টমারের'} Gmail-এ বার্তা পাঠানো হয়েছে!`,
-          `✓ Resolution updated and confirmation email sent to ${target?.userEmail || 'customer'}!`,
-          `✓ समाधान सफलतापूर्वक अपडेट हुआ और ग्राहक को ईमेल भेजा गया!`
-        )
-      );
+      const emailRes = await updateAppIssueStatus(issueId, newStatus, note, true);
+      if (emailRes.emailSent) {
+        setIssueNotice(
+          tr(
+            language,
+            `✓ স্ট্যাটাস সেভ হয়েছে এবং ${target?.userEmail || 'কাস্টমারের'} Gmail-এ আসল ইমেইল পাঠানো হয়েছে!`,
+            `✓ Resolution saved and email delivered to ${target?.userEmail || 'customer'}!`,
+            `✓ समाधान सेव हो गया और ग्राहक के Gmail पर ईमेल भेज दिया गया!`
+          )
+        );
+      } else {
+        setIssueNotice(
+          tr(
+            language,
+            `✓ স্ট্যাটাস সেভ হয়েছে (অ্যাকাউন্ট ট্র্যাকারে দেখা যাবে)। তবে রিয়েল Gmail পাঠাতে Payments ট্যাবে Card 5-এ Resend API Key যোগ করুন।`,
+            `✓ Status saved in ticket tracker. To also deliver emails to Gmail, add your free Resend API Key in Payments → Card 5.`,
+            `✓ स्थिति सेव हो गई। Gmail पर ईमेल भेजने के लिए Payments → Card 5 में Resend API Key जोड़ें।`
+          )
+        );
+      }
       setIssues((prev) =>
         prev.map((it) =>
           it.id === issueId
@@ -462,6 +504,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 resolutionNote: note,
                 resolvedAt: new Date().toISOString(),
                 resolvedBy: user.email || 'App Owner',
+                adminReplyEmailSent: emailRes.emailSent,
               }
             : it
         )
@@ -470,6 +513,29 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
       setIssueError(err?.message || 'Failed to update issue');
     } finally {
       setUpdatingIssueId(null);
+    }
+  };
+
+  const handleDeleteIssue = async (issueId: string) => {
+    setDeletingIssueId(issueId);
+    setIssueError('');
+    setIssueNotice('');
+    try {
+      await deleteAppIssue(issueId);
+      setIssues((prev) => prev.filter((it) => it.id !== issueId));
+      setConfirmDeleteIssueId(null);
+      setIssueNotice(
+        tr(
+          language,
+          'অভিযোগ / টিকেট স্থায়ীভাবে ডিলিট করা হয়েছে।',
+          'Support ticket deleted permanently.',
+          'शिकायत टिकट स्थायी रूप से हटा दिया गया।'
+        )
+      );
+    } catch (err: any) {
+      setIssueError(err?.message || 'Failed to delete ticket');
+    } finally {
+      setDeletingIssueId(null);
     }
   };
 
@@ -783,26 +849,75 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
     try {
       const res = await configureServerEmail({
         smtpUser: smtpUser.trim(),
-        smtpPass: smtpPass.trim(),
+        ...(resendKeyInput.trim() ? { resendKey: resendKeyInput.trim() } : {}),
       });
       setEmailStatus({
         configured: Boolean(res.configured),
         provider: res.provider,
+        hasSmtp: Boolean(res.hasSmtp),
         senderEmail: res.senderEmail,
+        hasResendKey: Boolean(res.hasResendKey),
+        resendKeyMasked: res.resendKeyMasked || null,
+        needsResendKey: Boolean(res.needsResendKey),
       });
-      setSmtpPass('');
-      setSmtpNotice(
-        tr(
-          language,
-          `স্বয়ংক্রিয় Gmail নোটিফিকেশন চালু হয়েছে (${res.senderEmail})! এখন থেকে প্রতিটি পেমেন্ট ও অনুমোদনের রসিদ Gmail-এ যাবে।`,
-          `Automatic Gmail notifications connected (${res.senderEmail})! Payment & approval receipts will now email automatically.`,
-          `ऑटोमैटिक Gmail नोटिफिकेशन सक्रिय (${res.senderEmail})! अब हर पेमेंट और अप्रूवल पर Gmail रसीद जाएगी।`
-        )
-      );
+      setResendKeyInput('');
+      if (res.configured) {
+        setSmtpNotice(
+          tr(
+            language,
+            `✓ প্রেরক Gmail (${res.senderEmail}) ও রিয়েল ইমেইল সার্ভিস (${res.provider.toUpperCase()}) চালু হয়েছে! এখন থেকে রসিদ ও সমাধান বার্তা সরাসরি Gmail-এ যাবে।`,
+            `✓ Sender Gmail (${res.senderEmail}) & live email delivery (${res.provider.toUpperCase()}) active! Receipts and replies will now email directly.`,
+            `✓ प्रेषक Gmail (${res.senderEmail}) व ईमेल सेवा (${res.provider.toUpperCase()}) सक्रिय है!`
+          )
+        );
+      } else {
+        setSmtpNotice(
+          tr(
+            language,
+            `প্রেরক Gmail (${res.senderEmail}) সেভ হয়েছে। রিয়েল ইমেইল ডেলিভারির জন্য নিচে আপনার ফ্রি Resend API Key (re_...) বসিয়ে সেভ করুন।`,
+            `Sender Gmail (${res.senderEmail}) saved. To send live emails, paste your free Resend API Key (re_...) below and save.`,
+            `प्रेषक Gmail (${res.senderEmail}) सेव हुआ। लाइव ईमेल के लिए नीचे Resend API Key (re_...) सेव करें।`
+          )
+        );
+      }
     } catch (err: any) {
-      setSmtpError(err?.message || 'Failed to verify Gmail SMTP credentials.');
+      setSmtpError(err?.message || 'Failed to save sender Gmail settings.');
     } finally {
       setSmtpSaving(false);
+    }
+  };
+
+  const handleSendTestEmail = async () => {
+    setTestingEmail(true);
+    setSmtpNotice('');
+    setSmtpError('');
+    try {
+      const res = await sendTestServerEmail(smtpUser.trim() || user.email || undefined);
+      if (res.emailSent) {
+        setSmtpNotice(
+          tr(
+            language,
+            `✓ টেস্ট ইমেইল পাঠানো হয়েছে (${res.recipient})! আপনার Gmail ইনবক্স বা স্প্যাম ফোল্ডার দেখুন।`,
+            `✓ Test email sent to ${res.recipient} via ${res.provider}! Check your inbox or spam folder.`,
+            `✓ टेस्ट ईमेल ${res.recipient} को भेजा गया!`
+          )
+        );
+      } else {
+        setSmtpError(
+          res.reason === 'no_email_provider_configured'
+            ? tr(
+                language,
+                'এখনো কোনো Resend API Key সেভ করা নেই। resend.com থেকে ফ্রি Key (re_...) নিয়ে এখানে সেভ করুন।',
+                'No Resend API Key configured yet. Get a free key (re_...) from resend.com and save it here.',
+                'अभी कोई Resend API Key सेव नहीं है। resend.com से फ्री Key लेकर यहाँ सेव करें।'
+              )
+            : `Email test returned: ${res.reason || 'failed'}`
+        );
+      }
+    } catch (err: any) {
+      setSmtpError(err?.message || 'Failed to send test email');
+    } finally {
+      setTestingEmail(false);
     }
   };
 
@@ -856,7 +971,8 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
           recipientName: sh.name,
           category: 'shop_registration',
           itemTitle: sh.name,
-          originalAmount: Number(sh.originalFeeAmount ?? sh.registrationFeeAmount ?? 0),
+          shopName: sh.name,
+          originalAmount: Number(sh.originalFeeAmount ?? ((sh.registrationFeeAmount || 0) + (sh.discountAmount || 0))),
           discountAmount: Number(sh.discountAmount ?? 0),
           couponCode: sh.couponCode,
           amountPaid: Number(sh.registrationFeeAmount ?? 0),
@@ -1190,7 +1306,14 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
     const normalizedUrl =
       rawUrl && !/^https?:\/\//i.test(rawUrl) ? `https://${rawUrl}` : rawUrl;
     if (!titleClean) {
-      setSpError(tr(language, 'স্ট্রিম অ্যাপের নাম লিখুন।', 'Enter stream title.', 'स्ट्रीम का नाम लिखें।'));
+      setSpError(
+        tr(
+          language,
+          isAllAccess ? 'ভিআইপি প্যাকের নাম লিখুন।' : 'স্ট্রিম অ্যাপের নাম লিখুন।',
+          isAllAccess ? 'Enter VIP pack title.' : 'Enter stream title.',
+          isAllAccess ? 'VIP पैक का नाम लिखें।' : 'स्ट्रीम का नाम लिखें।'
+        )
+      );
       return;
     }
     if (!isAllAccess && (!normalizedUrl || !/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(normalizedUrl))) {
@@ -1752,7 +1875,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                   dirtyHeroTextRef.current = true;
                   setHeroHighlight1(e.target.value);
                 }}
-                placeholder="Highlight 1"
+                placeholder={tr(language, 'হাইলাইট ১', 'Highlight 1', 'हाइलाइट 1')}
                 className="w-full px-3.5 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
               />
               <input
@@ -1763,7 +1886,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                   dirtyHeroTextRef.current = true;
                   setHeroHighlight2(e.target.value);
                 }}
-                placeholder="Highlight 2"
+                placeholder={tr(language, 'হাইলাইট ২', 'Highlight 2', 'हाइलाइट 2')}
                 className="w-full px-3.5 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
               />
             </div>
@@ -1874,7 +1997,11 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                       : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700'
                   }`}
                 >
-                  {opt === 'both' ? 'Both (Razorpay + UPI)' : opt === 'razorpay' ? 'Razorpay Only' : 'Direct UPI / QR'}
+                  {opt === 'both'
+                    ? tr(language, 'উভয়ই (Razorpay + UPI)', 'Both (Razorpay + UPI)', 'दोनों (Razorpay + UPI)')
+                    : opt === 'razorpay'
+                      ? tr(language, 'শুধু Razorpay', 'Razorpay Only', 'केवल Razorpay')
+                      : tr(language, 'সরাসরি UPI / QR', 'Direct UPI / QR', 'डायरेक्ट UPI / QR')}
                 </button>
               ))}
             </div>
@@ -1891,7 +2018,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                       setRzpTestResult(null);
                       setRazorpayKeyId(e.target.value);
                     }}
-                    placeholder="Razorpay Key ID"
+                    placeholder={tr(language, 'Razorpay Key ID লিখুন', 'Razorpay Key ID', 'Razorpay Key ID')}
                     className="w-full px-3.5 py-2.5 text-sm font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                   <div className="relative">
@@ -1985,9 +2112,9 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 <p className="text-[11px] text-slate-600 dark:text-slate-400">
                   {tr(
                     language,
-                    'চালু থাকলে: কাস্টমার সঠিক ১২-সংখ্যার UTR দেওয়ার পর আপনি নিজের অ্যাকাউন্টে টাকা চেক করে "Approve UTR" চাপলে তবেই পাসওয়ার্ড কোড পাবেন। বন্ধ থাকলে: সঠিক ১২-সংখ্যার UTR দিলে সাথে সাথে কোড চলে যাবে।',
-                    'ON: Customer receives unlock code only after you approve their submitted UTR. OFF: Strictly valid 12-digit NPCI UTR releases code immediately.',
-                    'ऑन: ग्राहक को कोड तभी मिलेगा जब आप UTR अप्रूव करेंगे। ऑफ: सही 12-अंक UTR पर तुरंत कोड मिलेगा।'
+                    'চালু থাকলে: কাস্টমার সঠিক Transaction ID / UTR দেওয়ার পর আপনি নিজের অ্যাকাউন্টে টাকা চেক করে "Approve UTR" চাপলে তবেই পাসওয়ার্ড কোড পাবেন। বন্ধ থাকলে: সঠিক Transaction ID / UTR দিলে সাথে সাথে কোড চলে যাবে।',
+                    'ON: Customer receives unlock code only after you approve their submitted UTR. OFF: Valid Transaction ID / UTR releases code immediately.',
+                    'ऑन: ग्राहक को कोड तभी मिलेगा जब आप UTR अप्रूव करेंगे। ऑफ: सही Transaction ID / UTR पर तुरंत कोड मिलेगा।'
                   )}
                 </p>
               </div>
@@ -2049,7 +2176,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                     dirtyConfigRef.current = true;
                     setOwnerPayeeName(e.target.value);
                   }}
-                  placeholder="Payee Name"
+                  placeholder={tr(language, 'প্রাপকের নাম', 'Payee Name', 'प्राप्तकर्ता का नाम')}
                   className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                 />
                 <input
@@ -2060,7 +2187,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                     dirtyConfigRef.current = true;
                     setOwnerPhonePeNumber(e.target.value.replace(/\D/g, '').slice(0, 10));
                   }}
-                  placeholder="UPI Mobile No."
+                  placeholder={tr(language, 'UPI মোবাইল নম্বর', 'UPI Mobile No.', 'UPI मोबाइल नंबर')}
                   className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                 />
                 <input
@@ -2071,7 +2198,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                     dirtyConfigRef.current = true;
                     setOwnerMerchantCode(e.target.value.replace(/\D/g, '').slice(0, 6));
                   }}
-                  placeholder="MCC"
+                  placeholder={tr(language, 'MCC কোড', 'MCC', 'MCC कोड')}
                   className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                 />
               </div>
@@ -2112,7 +2239,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
             </form>
           )}
 
-          {/* Card 5: Automatic Gmail Payment Receipt & Approval Mailer */}
+          {/* Card 5: Automatic Gmail Payment Receipt & Approval Mailer (No 16-char Password Needed) */}
           <form
             onSubmit={handleSaveGmailSmtp}
             className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4 lg:col-span-2"
@@ -2133,63 +2260,106 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
                   emailStatus.configured
                     ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : emailStatus.senderEmail
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
                     : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                 }`}
               >
                 {emailStatus.configured
-                  ? `${tr(language, 'সংযুক্ত', 'Connected', 'जुड़ा हुआ')}: ${emailStatus.senderEmail || emailStatus.provider}`
-                  : tr(language, 'এখনো Gmail সংযুক্ত নয়', 'Not Connected Yet', 'अभी कनेक्ट नहीं है')}
+                  ? `${tr(language, 'সংযুক্ত', 'Live', 'सक्रिय')}: ${emailStatus.senderEmail || emailStatus.provider} (${
+                      emailStatus.hasSmtp && emailStatus.hasResendKey
+                        ? 'SMTP + RESEND'
+                        : emailStatus.provider.toUpperCase()
+                    })`
+                  : emailStatus.senderEmail
+                  ? `${tr(language, 'Gmail সেভড — Resend Key প্রয়োজন', 'Gmail Saved — Needs Resend Key', 'Gmail सेव्ड — Resend Key आवश्यक')}: ${emailStatus.senderEmail}`
+                  : tr(language, 'এখনো Gmail সংযুক্ত নয়', 'Not Configured Yet', 'अभी सेट नहीं है')}
               </span>
             </div>
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              {tr(
-                language,
-                'কাস্টমার বা দোকানদার পেমেন্ট করলে বা আপনি/দোকানদার পেমেন্ট Approve করলে তাদের লগইন করা Gmail-এ স্বয়ংক্রিয় রসিদ পাঠাতে প্রেরক Gmail ও ১৬-অক্ষরের App Password সেভ করুন।',
-                'Connect your sender Gmail + 16-character Google App Password so every purchase, subscription, and approval automatically emails a detailed receipt to the payer Gmail.',
-                'प्रत्येक पेमेंट और अप्रूवल की रसीद सीधे ग्राहक/दुकानदार के Gmail पर ऑटोमैटिक भेजने के लिए प्रेषक Gmail और 16-अक्षरों का Google App Password सेव करें।'
-              )}
-            </p>
+
+            <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900 text-xs text-slate-700 dark:text-slate-300 space-y-1">
+              <p className="font-bold text-indigo-900 dark:text-indigo-200">
+                {tr(language, 'এটি কীভাবে কাজ করে? (১৬-অক্ষরের App Password ছাড়াই):', 'How it works (No 16-char Google App Password required):', 'यह कैसे काम करता है?')}
+              </p>
+              <p>
+                {tr(
+                  language,
+                  'কাস্টমার বা দোকানদার পেমেন্ট করলে, পেমেন্ট Approve করলে বা কোনো অভিযোগের সমাধান করলে এই সিস্টেমটি আপনার সংযুক্ত প্রেরক Gmail (Reply-To) থেকে সরাসরি তাদের লগইন করা Gmail-এ রসিদ, আনলক কোড ও সমাধান ইমেইল পাঠায়। কোনো ১৬-অক্ষরের Google App Password দেওয়ার দরকার নেই।',
+                  'Whenever a customer or shop owner pays, gets approved, or receives a ticket reply, the server automatically emails the receipt, unlock code, or reply to their signed-in Gmail with your saved Gmail as Reply-To. No 16-character Google password needed.',
+                  'जब कोई पेमेंट करता है, अप्रूव होता है या शिकायत हल होती है, तो सिस्टम ऑटोमैटिक उनके Gmail पर रसीद व उत्तर भेज देता है। किसी 16-अक्षर के पासवर्ड की जरूरत नहीं है।'
+                )}
+              </p>
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <input
-                type="email"
-                value={smtpUser}
-                onChange={(e) => setSmtpUser(e.target.value)}
-                placeholder={emailStatus.senderEmail || 'mycarts.sender@gmail.com'}
-                className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
-              />
-              <div className="relative">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                  {tr(language, 'আপনার প্রেরক / রিপ্লাই-টু Gmail *', 'Your Sender / Reply-To Gmail *', 'आपका प्रेषक Gmail *')}
+                </label>
                 <input
-                  type={showSmtpPass ? 'text' : 'password'}
-                  value={smtpPass}
-                  onChange={(e) => setSmtpPass(e.target.value)}
-                  placeholder={tr(
-                    language,
-                    'Gmail App Password (১৬ অক্ষর)',
-                    'Gmail 16-char App Password',
-                    'Gmail 16-अक्षरों का App Password'
-                  )}
-                  className="w-full pl-3.5 pr-10 py-2.5 text-sm font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  type="email"
+                  value={smtpUser}
+                  onChange={(e) => setSmtpUser(e.target.value)}
+                  placeholder={emailStatus.senderEmail || 'ownerayan7@gmail.com'}
+                  className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowSmtpPass((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
-                >
-                  {showSmtpPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                  {tr(
+                    language,
+                    'Resend API Key (রিয়েল ইমেইল পাঠানোর জন্য — resend.com থেকে ফ্রি)',
+                    'Resend API Key (for live email delivery — free at resend.com)',
+                    'Resend API Key (लाइव ईमेल भेजने के लिए — resend.com पर फ्री)'
+                  )}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showResendKey ? 'text' : 'password'}
+                    value={resendKeyInput}
+                    onChange={(e) => setResendKeyInput(e.target.value)}
+                    placeholder={
+                      emailStatus.resendKeyMasked
+                        ? `Saved: ${emailStatus.resendKeyMasked}`
+                        : 're_xxxxxxxxxxxxxxxxxxxxxxxxxx'
+                    }
+                    className="w-full pl-3.5 pr-10 py-2.5 text-sm font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResendKey((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
+                  >
+                    {showResendKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
             </div>
+
             {smtpNotice && <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">{smtpNotice}</p>}
             {smtpError && <p className="text-xs font-semibold text-red-600 dark:text-red-300">{smtpError}</p>}
-            <button
-              type="submit"
-              disabled={smtpSaving || !smtpUser.trim() || !smtpPass.trim()}
-              className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold rounded-xl cursor-pointer"
-            >
-              {smtpSaving
-                ? tr(language, 'যাচাই হচ্ছে...', 'Verifying...', 'सत्यापन हो रहा है...')
-                : tr(language, 'Gmail যাচাই করে সেভ করুন', 'Verify & Save Gmail Mailer', 'Gmail सत्यापित कर सेव करें')}
-            </button>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="submit"
+                disabled={smtpSaving || !smtpUser.trim()}
+                className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold rounded-xl cursor-pointer"
+              >
+                {smtpSaving
+                  ? tr(language, 'সেভ হচ্ছে...', 'Saving...', 'सेव हो रहा है...')
+                  : tr(language, 'Gmail ও ইমেইল সেটিংস সেভ করুন', 'Save Gmail Notification Settings', 'Gmail सेटिंग्स सेव करें')}
+              </button>
+              <button
+                type="button"
+                disabled={testingEmail || !emailStatus.configured}
+                onClick={() => void handleSendTestEmail()}
+                className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-800 dark:text-slate-200 text-xs font-bold rounded-xl cursor-pointer border border-slate-300 dark:border-slate-700"
+              >
+                {testingEmail
+                  ? tr(language, 'পাঠানো হচ্ছে...', 'Sending...', 'भेजा जा रहा है...')
+                  : tr(language, 'টেস্ট ইমেইল পাঠিয়ে যাচাই করুন', 'Send Test Email', 'टेस्ट ईमेल भेजें')}
+              </button>
+            </div>
           </form>
         </div>
       )}
@@ -2242,7 +2412,8 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                             recipientName: of.shopName,
                             category: 'offer_boost',
                             itemTitle: of.title,
-                            originalAmount: Number(of.originalFeeAmount ?? of.boostFeePaid ?? 0),
+                            shopName: of.shopName,
+                            originalAmount: Number(of.originalFeeAmount ?? ((of.boostFeePaid || 0) + (of.discountAmount || 0))),
                             discountAmount: Number(of.discountAmount ?? 0),
                             couponCode: of.couponCode,
                             amountPaid: Number(of.boostFeePaid ?? 0),
@@ -2327,7 +2498,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                   type="text"
                   value={appDesc}
                   onChange={(e) => setAppDesc(e.target.value)}
-                  placeholder="Short description"
+                  placeholder={tr(language, 'সংক্ষিপ্ত বিবরণ', 'Short description', 'संक्षिप्त विवरण')}
                   className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                 />
                 <div className="flex flex-col sm:flex-row gap-2">
@@ -2428,8 +2599,85 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
               </div>
             </div>
 
-            {/* Global Promo Coupons */}
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+            {/* Global Promo Coupons & Master Toggles */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                <div className="space-y-1">
+                  <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <TicketPercent className="w-5 h-5 text-purple-600" />
+                    <span>
+                      {tr(
+                        language,
+                        'অ্যাপ ওনার কুপন ও স্ট্রিম পাস অফার মাস্টার কন্ট্রোল',
+                        'App Owner Coupons & Stream Pass Offer Master Control',
+                        'ऐप ओनर कूपन और स्ट्रीम पास ऑफ़र मास्टर कंट्रोल'
+                      )}
+                    </span>
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {tr(
+                      language,
+                      'পুরো অ্যাপের কুপন সিস্টেম এবং স্ট্রিমিং প্যাক কুপন সিস্টেম চালু (ON) বা বন্ধ (OFF) রাখুন।',
+                      'Globally turn ON or OFF the coupon system and stream pass coupon system.',
+                      'पूरे ऐप के कूपन सिस्टम और स्ट्रीमिंग पास कूपन सिस्टम को चालू या बंद करें।'
+                    )}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const nextVal = config.couponsEnabled === false;
+                      try {
+                        await saveAppConfig(user.id, { couponsEnabled: nextVal }, config.configRevision || 1);
+                        setNotice(
+                          nextVal
+                            ? tr(language, '✓ গ্লোবাল কুপন সিস্টেম চালু করা হয়েছে।', '✓ Global coupons enabled.', '✓ ग्लोबल कूपन चालू किया गया।')
+                            : tr(language, '✓ গ্লোবাল কুপন সিস্টেম বন্ধ করা হয়েছে।', '✓ Global coupons disabled.', '✓ ग्लोबल कूपन बंद किया गया।')
+                        );
+                      } catch (err: any) {
+                        setAuthError(err?.message || 'Failed to toggle global coupons');
+                      }
+                    }}
+                    className={`px-4 py-2 text-xs font-bold rounded-xl border transition-all cursor-pointer ${
+                      config.couponsEnabled !== false
+                        ? 'bg-emerald-600 text-white border-emerald-700 shadow-sm'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    {config.couponsEnabled !== false
+                      ? tr(language, '🟢 গ্লোবাল কুপন: চালু (ON)', '🟢 Global Coupons: ON', '🟢 ग्लोबल कूपन: चालू')
+                      : tr(language, '🔴 গ্লোবাল কুপন: বন্ধ (OFF)', '🔴 Global Coupons: OFF', '🔴 ग्लोबल कूपन: बंद')}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const nextVal = config.streamCouponsEnabled === false;
+                      try {
+                        await saveAppConfig(user.id, { streamCouponsEnabled: nextVal }, config.configRevision || 1);
+                        setNotice(
+                          nextVal
+                            ? tr(language, '✓ স্ট্রিমিং পাস কুপন সিস্টেম চালু করা হয়েছে।', '✓ Stream pass coupons enabled.', '✓ स्ट्रीमिंग पास कूपन चालू किए गए।')
+                            : tr(language, '✓ স্ট্রিমিং পাস কুপন সিস্টেম বন্ধ করা হয়েছে।', '✓ Stream pass coupons disabled.', '✓ स्ट्रीमिंग पास कूपन बंद किए गए।')
+                        );
+                      } catch (err: any) {
+                        setAuthError(err?.message || 'Failed to toggle stream coupons');
+                      }
+                    }}
+                    className={`px-4 py-2 text-xs font-bold rounded-xl border transition-all cursor-pointer ${
+                      config.streamCouponsEnabled !== false
+                        ? 'bg-purple-600 text-white border-purple-700 shadow-sm'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    {config.streamCouponsEnabled !== false
+                      ? tr(language, '🟣 স্ট্রিম পাস কুপন: চালু (ON)', '🟣 Stream Coupons: ON', '🟣 स्ट्रीम कूपन: चालू')
+                      : tr(language, '🟣 স্ট্রিম পাস কুপন: বন্ধ (OFF)', '🟣 Stream Coupons: OFF', '🟣 स्ट्रीम कूपन: बंद')}
+                  </button>
+                </div>
+              </div>
+
               <div className="space-y-1">
                 <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                   <TicketPercent className="w-4 h-4 text-blue-700 shrink-0" />
@@ -2445,8 +2693,8 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   {tr(
                     language,
-                    'দোকানদারদের অ্যাপ রেজিস্ট্রেশন ফি, হাইলাইট ভিডিও/পোস্ট বুস্ট ফি, অথবা স্ট্রিমিং পাস / VIP প্যাকের জন্য অফার কুপন তৈরি করুন (কাস্টমারের দোকানের পণ্য অফার শুধু দোকানদার নিজের প্যানেলে দেবেন)।',
-                    'Create promo coupons for Shop Registration Fee, Highlight Video/Post Boost Fee, or Streaming Passes & VIP Packs (store product offers belong in Shop Owner panels).',
+                    'দোকানদারদের অ্যাপ রেজিস্ট্রেশন ফি, হাইলাইট ভিডিও/পোস্ট বুস্ট ফি, অথবা স্ট্রিমিং পাস / VIP প্যাকের জন্য অফার কুপন তৈরি করুন।',
+                    'Create promo coupons for Shop Registration Fee, Highlight Video/Post Boost Fee, or Streaming Passes & VIP Packs.',
                     'दुकान रजिस्ट्रेशन शुल्क, हाइलाइट वीडियो/पोस्ट बूस्ट शुल्क, या स्ट्रीमिंग पास व VIP पैक के लिए ऑफ़र कूपन बनाएं।'
                   )}
                 </p>
@@ -2711,14 +2959,20 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                      {tr(language, 'স্ট্রিম / অ্যাপের নাম', 'Stream / App Title', 'स्ट्रीम / ऐप का नाम')}
+                      {spPackType === 'all_access'
+                        ? tr(language, 'ভিআইপি প্যাকের নাম', 'VIP Pack Title', 'VIP पैक का नाम')
+                        : tr(language, 'স্ট্রিম / অ্যাপের নাম', 'Stream / App Title', 'स्ट्रीम / ऐप का नाम')}
                     </label>
                     <input
                       type="text"
                       required
                       value={spTitle}
                       onChange={(e) => setSpTitle(e.target.value)}
-                      placeholder={tr(language, 'যেমন: IPL Live Pass / Movie Night', 'e.g. Live Cricket Pass / Weekend Movie', 'जैसे: लाइव क्रिकेट पास')}
+                      placeholder={
+                        spPackType === 'all_access'
+                          ? tr(language, 'যেমন: 👑 অল-অ্যাক্সেস ভিআইপি সাবস্ক্রিপশন', 'e.g. All-Access VIP Subscription', 'जैसे: ऑल-एक्सेस वीआईपी सब्सक्रिप्शन')
+                          : tr(language, 'যেমন: IPL Live Pass / Movie Night', 'e.g. Live Cricket Pass / Weekend Movie', 'जैसे: लाइव क्रिकेट पास')
+                      }
                       className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                     />
                   </div>
@@ -2730,7 +2984,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                       type="text"
                       value={spBadge}
                       onChange={(e) => setSpBadge(e.target.value)}
-                      placeholder="FREE LIVE / SPORTS PASS"
+                      placeholder={tr(language, 'ফ্রি লাইভ / স্পোর্টস পাস', 'FREE LIVE / SPORTS PASS', 'फ्री लाइव / स्पोर्ट्स पास')}
                       className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                     />
                   </div>
@@ -2744,7 +2998,15 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => setSpPackType('single')}
+                      onClick={() => {
+                        setSpPackType('single');
+                        if (spTitle.includes('অল-অ্যাক্সেস') || spTitle.includes('VIP')) {
+                          setSpTitle('');
+                        }
+                        if (spBadge === 'ALL-ACCESS VIP') {
+                          setSpBadge('STREAM PASS');
+                        }
+                      }}
                       className={`p-2 rounded-lg text-xs font-bold border text-left cursor-pointer transition-all ${
                         spPackType === 'single'
                           ? 'bg-purple-50 dark:bg-purple-950/60 border-purple-500 text-purple-700 dark:text-purple-300 ring-1 ring-purple-500'
@@ -2755,7 +3017,15 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setSpPackType('all_access')}
+                      onClick={() => {
+                        setSpPackType('all_access');
+                        if (!spTitle || spTitle === 'IPL Live Pass' || !spTitle.includes('VIP')) {
+                          setSpTitle('👑 অল-অ্যাক্সেস ভিআইপি সাবস্ক্রিপশন (সব স্ট্রিম আনলক)');
+                        }
+                        if (!spBadge || spBadge === 'LIVE STREAM') {
+                          setSpBadge('ALL-ACCESS VIP');
+                        }
+                      }}
                       className={`p-2 rounded-lg text-xs font-bold border text-left cursor-pointer transition-all ${
                         spPackType === 'all_access'
                           ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-500 text-amber-700 dark:text-amber-300 ring-1 ring-amber-500'
@@ -2783,7 +3053,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                         min={0}
                         value={spPrice7Days}
                         onChange={(e) => setSpPrice7Days(e.target.value)}
-                        placeholder="e.g. 29"
+                        placeholder={tr(language, 'যেমন 29', 'e.g. 29', 'जैसे 29')}
                         className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                       />
                     </div>
@@ -2796,7 +3066,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                         min={0}
                         value={spPriceMonthly}
                         onChange={(e) => setSpPriceMonthly(e.target.value)}
-                        placeholder="e.g. 99"
+                        placeholder={tr(language, 'যেমন 99', 'e.g. 99', 'जैसे 99')}
                         className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                       />
                     </div>
@@ -2809,7 +3079,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                         min={0}
                         value={spPriceYearly}
                         onChange={(e) => setSpPriceYearly(e.target.value)}
-                        placeholder="e.g. 499"
+                        placeholder={tr(language, 'যেমন 499', 'e.g. 499', 'जैसे 499')}
                         className="w-full px-2.5 py-1.5 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                       />
                     </div>
@@ -3089,7 +3359,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                                       recipientName: sub.userName,
                                       category: 'stream_pass',
                                       itemTitle: sub.passTitle,
-                                      originalAmount: Number(sub.originalAmount ?? sub.amountPaid ?? 0),
+                                      originalAmount: Number(sub.originalAmount ?? ((sub.amountPaid || 0) + (sub.discountAmount || 0))),
                                       discountAmount: Number(sub.discountAmount ?? 0),
                                       couponCode: sub.couponCode,
                                       amountPaid: Number(sub.amountPaid ?? 0),
@@ -3118,7 +3388,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                                       recipientName: sub.userName,
                                       category: 'stream_pass',
                                       itemTitle: sub.passTitle,
-                                      originalAmount: Number(sub.originalAmount ?? sub.amountPaid ?? 0),
+                                      originalAmount: Number(sub.originalAmount ?? ((sub.amountPaid || 0) + (sub.discountAmount || 0))),
                                       discountAmount: Number(sub.discountAmount ?? 0),
                                       couponCode: sub.couponCode,
                                       amountPaid: Number(sub.amountPaid ?? 0),
@@ -3152,7 +3422,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                                     recipientName: sub.userName,
                                     category: 'stream_pass',
                                     itemTitle: sub.passTitle,
-                                    originalAmount: Number(sub.originalAmount ?? sub.amountPaid ?? 0),
+                                    originalAmount: Number(sub.originalAmount ?? ((sub.amountPaid || 0) + (sub.discountAmount || 0))),
                                     discountAmount: Number(sub.discountAmount ?? 0),
                                     couponCode: sub.couponCode,
                                     amountPaid: Number(sub.amountPaid ?? 0),
@@ -3177,17 +3447,46 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                                   : tr(language, 'পুনরায় চালু', 'Re-activate', 'फिर से चालू')}
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                if (window.confirm('Delete this subscriber/payment record permanently?')) {
-                                  await deleteStreamPassSubscriptionFirestore(sub.id);
-                                }
-                              }}
-                              className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-red-100 hover:bg-red-200 dark:bg-red-950 dark:hover:bg-red-900 text-red-800 dark:text-red-200 border border-red-300 dark:border-red-800 cursor-pointer"
-                            >
-                              🗑️ {tr(language, 'ডিলিট', 'Delete', 'हटाएं')}
-                            </button>
+                            {confirmDeleteSubId === sub.id ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={deletingSubId === sub.id}
+                                  onClick={async () => {
+                                    setDeletingSubId(sub.id);
+                                    try {
+                                      await deleteStreamPassSubscriptionFirestore(sub.id);
+                                      setConfirmDeleteSubId(null);
+                                    } catch (err: any) {
+                                      setSpError(err?.message || 'Failed to delete subscriber record');
+                                    } finally {
+                                      setDeletingSubId(null);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-red-600 hover:bg-red-700 text-white cursor-pointer disabled:opacity-50"
+                                >
+                                  {deletingSubId === sub.id
+                                    ? '...'
+                                    : tr(language, 'হ্যাঁ, চিরতরে ডিলিট করুন', 'Confirm Delete', 'पक्का हटाएं')}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteSubId(null)}
+                                  className="px-2 py-1 text-[11px] font-semibold rounded-lg bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                                >
+                                  {tr(language, 'বাতিল', 'Cancel', 'रद्द')}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteSubId(sub.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg bg-red-100 hover:bg-red-200 dark:bg-red-950 dark:hover:bg-red-900 text-red-800 dark:text-red-200 border border-red-300 dark:border-red-800 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>{tr(language, 'ডিলিট', 'Delete', 'हटाएं')}</span>
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -3233,9 +3532,9 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 onChange={(e) => setEditUserRole(e.target.value as UserRole)}
                 className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
               >
-                <option value="customer">customer</option>
-                <option value="employee">employee (Field Officer)</option>
-                <option value="shop_owner">shop_owner</option>
+                <option value="customer">{tr(language, 'কাস্টমার (Customer)', 'Customer', 'ग्राहक')}</option>
+                <option value="employee">{tr(language, 'কর্মচারী (Field Officer)', 'Employee (Field Officer)', 'कर्मचारी (फील्ड ऑफिसर)')}</option>
+                <option value="shop_owner">{tr(language, 'দোকানদার (Shop Owner)', 'Shop Owner', 'दुकानदार')}</option>
               </select>
             </div>
             <div>
@@ -3247,20 +3546,20 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 maxLength={10}
                 value={editUserMobile}
                 onChange={(e) => setEditUserMobile(e.target.value.replace(/\D/g, '').slice(0, 10))}
-                placeholder="10-digit Mobile"
+                placeholder={tr(language, '১০-অঙ্কের মোবাইল', '10-digit Mobile', '10-अंकीय मोबाइल')}
                 className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
               />
             </div>
             <div>
               <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                PIN Code
+                {tr(language, 'PIN কোড', 'PIN Code', 'PIN कोड')}
               </label>
               <input
                 type="text"
                 maxLength={6}
                 value={editUserPin}
                 onChange={(e) => setEditUserPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="6-digit PIN"
+                placeholder={tr(language, '৬-অঙ্কের PIN', '6-digit PIN', '6-अंकीय PIN')}
                 className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
               />
             </div>
@@ -3272,7 +3571,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 type="text"
                 value={editUserArea}
                 onChange={(e) => setEditUserArea(e.target.value)}
-                placeholder="Area Name"
+                placeholder={tr(language, 'এলাকার নাম', 'Area Name', 'क्षेत्र का नाम')}
                 className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
               />
             </div>
@@ -3284,7 +3583,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 type="text"
                 value={editUserProf}
                 onChange={(e) => setEditUserProf(e.target.value)}
-                placeholder="Profession"
+                placeholder={tr(language, 'পদবী / পেশা', 'Profession', 'पद')}
                 className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
               />
             </div>
@@ -3297,7 +3596,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 maxLength={10}
                 value={editUserContact}
                 onChange={(e) => setEditUserContact(e.target.value.replace(/\D/g, '').slice(0, 10))}
-                placeholder="Support Phone"
+                placeholder={tr(language, 'সাপোর্ট ফোন নম্বর', 'Support Phone', 'सपोर्ट फ़ोन नंबर')}
                 className="w-full px-3 py-2 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
               />
             </div>
@@ -3377,7 +3676,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                       maxLength={6}
                       value={empPinCode}
                       onChange={(e) => setEmpPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      placeholder="e.g. 721641"
+                      placeholder={tr(language, 'যেমন 721641', 'e.g. 721641', 'जैसे 721641')}
                       className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                     />
                   </div>
@@ -3404,7 +3703,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                     required
                     value={empProfession}
                     onChange={(e) => setEmpProfession(e.target.value)}
-                    placeholder="Field Officer & Customer Care"
+                    placeholder={tr(language, 'ফিল্ড অফিসার ও কাস্টমার কেয়ার', 'Field Officer & Customer Care', 'फील्ड ऑफिसर व कस्टमर केयर')}
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                 </div>
@@ -3419,7 +3718,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                     maxLength={10}
                     value={empContactNumber}
                     onChange={(e) => setEmpContactNumber(e.target.value.replace(/\D/g, '').slice(0, 10))}
-                    placeholder="10-digit Mobile Number"
+                    placeholder={tr(language, '১০-অঙ্কের মোবাইল নম্বর', '10-digit Mobile Number', '10-अंकीय मोबाइल नंबर')}
                     className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
                   />
                 </div>
@@ -3932,13 +4231,15 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
           if (issuesFilterStatus !== 'all' && t.status !== issuesFilterStatus) return false;
           if (issuesFilterCategory !== 'all' && t.category !== issuesFilterCategory) return false;
           if (!queryLower) return true;
+          const utrStr = (t.extractedUtr || t.utr || '').toLowerCase();
           return (
             (t.id || '').toLowerCase().includes(queryLower) ||
             (t.userEmail || '').toLowerCase().includes(queryLower) ||
             (t.userName || '').toLowerCase().includes(queryLower) ||
             (t.userMobile || '').toLowerCase().includes(queryLower) ||
-            (t.utr || '').toLowerCase().includes(queryLower) ||
+            utrStr.includes(queryLower) ||
             (t.orderId || '').toLowerCase().includes(queryLower) ||
+            (t.shopName || '').toLowerCase().includes(queryLower) ||
             (t.subject || '').toLowerCase().includes(queryLower) ||
             (t.description || '').toLowerCase().includes(queryLower)
           );
@@ -3953,14 +4254,19 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
           switch (cat) {
             case 'payment':
               return { label: tr(language, '💳 পেমেন্ট / UTR', '💳 Payment / UTR', '💳 भुगतान / UTR'), color: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300' };
+            case 'streaming':
+              return { label: tr(language, '🎬 স্ট্রিম পাস', '🎬 Stream Pass', '🎬 स्ट्रीम पास'), color: 'bg-purple-100 text-purple-800 dark:bg-purple-950/60 dark:text-purple-300' };
+            case 'shop_order':
             case 'order_problem':
-              return { label: tr(language, '📦 অর্ডার সমস্যা', '📦 Order Issue', '📦 ऑर्डर समस्या'), color: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' };
+              return { label: tr(language, '🛍️ অর্ডার ও দোকান', '🛍️ Shop / Order', '🛍️ ऑर्डर व दुकान'), color: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' };
             case 'delivery_issue':
               return { label: tr(language, '🚚 ডেলিভারি সমস্যা', '🚚 Delivery Issue', '🚚 डिलीवरी समस्या'), color: 'bg-orange-100 text-orange-800 dark:bg-orange-950/60 dark:text-orange-300' };
+            case 'account_login':
             case 'account_issue':
               return { label: tr(language, '👤 অ্যাকাউন্ট সমস্যা', '👤 Account Issue', '👤 अकाउंट समस्या'), color: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-950/60 dark:text-cyan-300' };
+            case 'bug_technical':
             case 'app_bug':
-              return { label: tr(language, '⚙️ কারিগরি ত্রুটি', '⚙️ Technical Bug', '⚙️ तकनीकी समस्या'), color: 'bg-purple-100 text-purple-800 dark:bg-purple-950/60 dark:text-purple-300' };
+              return { label: tr(language, '⚙️ কারিগরি ত্রুটি', '⚙️ Technical Bug', '⚙️ तकनीकी समस्या'), color: 'bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300' };
             default:
               return { label: tr(language, '📝 সাধারণ অভিযোগ', '📝 General Issue', '📝 सामान्य शिकायत'), color: 'bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-200' };
           }
@@ -3987,9 +4293,9 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                       {tr(
                         language,
-                        'পেমেন্ট প্রুফ ও UTR যাচাই করুন, সমস্যা সমাধান করে সরাসরি কাস্টমারের Gmail-এ নোটিফিকেশন পাঠান।',
-                        'Verify payment proofs & UTR, resolve tickets and send automated Gmail updates to users.',
-                        'पेमेंट प्रूफ व UTR जांचें, समाधान करें और सीधे ग्राहक के Gmail पर सूचना भेजें।'
+                        'পেমেন্ট রসিদ ও Transaction ID / UTR যাচাই করুন, কাস্টমার/দোকানদারের সম্পূর্ণ তথ্য দেখুন, উত্তর দিন বা টিকেট ডিলিট করুন।',
+                        'Verify payment receipts & Transaction ID / UTR, inspect customer/shop details, reply or delete tickets.',
+                        'पेमेंट रसीद व Transaction ID / UTR जांचें, समाधान करें या टिकट हटाएं।'
                       )}
                     </p>
                   </div>
@@ -4084,9 +4390,9 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                     onChange={(e) => setIssuesSearch(e.target.value)}
                     placeholder={tr(
                       language,
-                      'টিকেট নং, UTR, নাম, মোবাইল বা ইমেইল দিয়ে খুঁজুন...',
-                      'Search by Ticket ID, UTR, name, mobile or email...',
-                      'टिकट नं, UTR, नाम, मोबाइल या ईमेल से खोजें...'
+                      'টিকেট নং, Transaction ID / UTR, নাম, মোবাইল বা ইমেইল দিয়ে খুঁজুন...',
+                      'Search by Ticket ID, Transaction ID / UTR, name, mobile or email...',
+                      'टिकट नं, Transaction ID / UTR, नाम, मोबाइल या ईमेल से खोजें...'
                     )}
                     className="w-full pl-9 pr-3 py-2 text-xs rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-500"
                   />
@@ -4108,11 +4414,11 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                 >
                   <option value="all">{tr(language, 'সব ক্যাটাগরি', 'All Categories', 'सभी श्रेणियां')}</option>
                   <option value="payment">{tr(language, 'পেমেন্ট / UTR সমস্যা', 'Payment / UTR Issue', 'भुगतान / UTR समस्या')}</option>
-                  <option value="order_problem">{tr(language, 'অর্ডার সমস্যা', 'Order Issue', 'ऑर्डर समस्या')}</option>
-                  <option value="delivery_issue">{tr(language, 'ডেলিভারি সমস্যা', 'Delivery Issue', 'डिलीवरी समस्या')}</option>
-                  <option value="account_issue">{tr(language, 'অ্যাকাউন্ট সমস্যা', 'Account Issue', 'अकाउंट समस्या')}</option>
-                  <option value="app_bug">{tr(language, 'কারিগরি ত্রুটি', 'App Bug', 'तकनीकी समस्या')}</option>
-                  <option value="other">{tr(language, 'অন্যান্য', 'Other', 'अन्य')}</option>
+                  <option value="streaming">{tr(language, 'স্ট্রিম পাস সমস্যা', 'Stream Pass', 'स्ट्रीम पास')}</option>
+                  <option value="shop_order">{tr(language, 'অর্ডার ও দোকান সমস্যা', 'Shop / Order Issue', 'ऑर्डर व दुकान समस्या')}</option>
+                  <option value="account_login">{tr(language, 'অ্যাকাউন্ট / লগইন', 'Account / Login', 'अकाउंट / लॉगिन')}</option>
+                  <option value="bug_technical">{tr(language, 'কারিগরি ত্রুটি', 'Technical Bug', 'तकनीकी समस्या')}</option>
+                  <option value="general">{tr(language, 'অন্যান্য', 'General / Other', 'अन्य')}</option>
                 </select>
               </div>
             </div>
@@ -4152,6 +4458,10 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                   const currentNote = resolutionNoteInput[t.id] !== undefined ? resolutionNoteInput[t.id] : (t.resolutionNote || '');
                   const isPending = t.status === 'pending';
                   const isResolved = t.status === 'resolved';
+                  const ticketUtr = (t.extractedUtr || t.utr || '').trim();
+                  const userRecord = allUsers.find(
+                    (u) => u.id === t.userId || (t.userEmail && u.email?.toLowerCase() === t.userEmail.toLowerCase())
+                  );
 
                   return (
                     <div
@@ -4174,6 +4484,11 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                             <span className={`px-2.5 py-0.5 rounded-lg text-xs font-bold ${catBadge.color}`}>
                               {catBadge.label}
                             </span>
+                            {t.targetRole === 'shop_owner' && (
+                              <span className="px-2.5 py-0.5 rounded-lg text-xs font-bold bg-indigo-50 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300">
+                                🏪 {t.shopName || t.shopId || 'Shop Owner'}
+                              </span>
+                            )}
                             <span
                               className={`px-2.5 py-0.5 rounded-lg text-xs font-extrabold uppercase ${
                                 t.status === 'resolved'
@@ -4193,10 +4508,10 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                           </p>
                         </div>
 
-                        {/* Customer Quick Contacts */}
+                        {/* Customer / Shop Owner Profile & Delete */}
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <span className="font-bold text-slate-800 dark:text-slate-200">
-                            {t.userName || 'Customer'}
+                            {t.userName || userRecord?.name || 'Customer'} ({t.userRole || userRecord?.role || 'customer'})
                           </span>
                           {t.userEmail && (
                             <a
@@ -4207,17 +4522,77 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                               <span>{t.userEmail}</span>
                             </a>
                           )}
-                          {t.userMobile && (
+                          {(t.userMobile || userRecord?.mobile) && (
                             <a
-                              href={`tel:${t.userMobile}`}
+                              href={`tel:${t.userMobile || userRecord?.mobile}`}
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:underline font-mono"
                             >
                               <Phone className="w-3 h-3" />
-                              <span>{t.userMobile}</span>
+                              <span>{t.userMobile || userRecord?.mobile}</span>
                             </a>
+                          )}
+                          {confirmDeleteIssueId === t.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={deletingIssueId === t.id}
+                                onClick={() => void handleDeleteIssue(t.id)}
+                                className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                {deletingIssueId === t.id ? '...' : tr(language, 'হ্যাঁ, ডিলিট', 'Confirm', 'पक्का हटाएं')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteIssueId(null)}
+                                className="px-2 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                              >
+                                {tr(language, 'না', 'No', 'नहीं')}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteIssueId(t.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 dark:bg-red-950/40 dark:hover:bg-red-900/60 text-red-700 dark:text-red-300 font-semibold cursor-pointer"
+                              title={tr(language, 'টিকেট ডিলিট করুন', 'Delete Ticket', 'टिकट हटाएं')}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>{tr(language, 'ডিলিট', 'Delete', 'हटाएं')}</span>
+                            </button>
                           )}
                         </div>
                       </div>
+
+                      {/* Address / PIN / Order Context Row */}
+                      {(t.userPin || userRecord?.pinCode || t.userArea || userRecord?.areaName || t.userAddress || userRecord?.address || t.orderId || t.streamPassId) && (
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                          {(t.userPin || userRecord?.pinCode) && (
+                            <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono">
+                              PIN: {t.userPin || userRecord?.pinCode}
+                            </span>
+                          )}
+                          {(t.userArea || userRecord?.areaName) && (
+                            <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
+                              {t.userArea || userRecord?.areaName}
+                            </span>
+                          )}
+                          {(t.userAddress || userRecord?.address) && (
+                            <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
+                              {t.userAddress || userRecord?.address}
+                            </span>
+                          )}
+                          {t.orderId && (
+                            <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-mono font-bold">
+                              Order ID: {t.orderId}
+                            </span>
+                          )}
+                          {t.streamPassId && (
+                            <span className="px-2 py-0.5 rounded bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 font-mono font-bold">
+                              Pass ID: {t.streamPassId}
+                            </span>
+                          )}
+                        </div>
+                      )}
 
                       {/* Subject & Description */}
                       <div className="space-y-1.5">
@@ -4229,53 +4604,129 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                         </p>
                       </div>
 
-                      {/* Payment Proof / UTR Details (if payment category or has details) */}
-                      {(t.utr || t.paymentProofUrl || (t.paymentAmount && t.paymentAmount > 0)) && (
+                      {/* Payment Proof / Transaction ID & Full Form Details */}
+                      {(ticketUtr ||
+                        t.paymentProofUrl ||
+                        (t.paymentAmount && t.paymentAmount > 0) ||
+                        t.paymentDate ||
+                        t.paymentTime ||
+                        t.payerName ||
+                        t.payeeName ||
+                        t.receiptStatus ||
+                        t.paymentApp ||
+                        t.orderId ||
+                        t.streamPassId ||
+                        t.rawTextSummary) && (
                         <div className="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-xs font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
                               <CreditCard className="w-4 h-4 text-indigo-700 dark:text-indigo-400" />
-                              <span>{tr(language, 'পেমেন্ট তথ্য ও UTR রেকর্ড:', 'Payment Details & UTR Record:', 'भुगतान विवरण व UTR:')}</span>
+                              <span>{tr(language, 'পেমেন্ট তথ্য ও সম্পূর্ণ ফর্ম রেকর্ড:', 'Complete Payment & Receipt Details:', 'भुगतान और रसीद का पूरा विवरण:')}</span>
                             </span>
-                            {t.orderId && (
-                              <span className="text-xs font-mono font-bold text-slate-600 dark:text-slate-400">
-                                Order ID: #{t.orderId}
+                            {t.receiptStatus && (
+                              <span className="text-xs font-bold text-blue-800 dark:text-blue-300 bg-blue-100 dark:bg-blue-950/60 px-2.5 py-0.5 rounded-md border border-blue-200 dark:border-blue-800">
+                                {tr(language, 'রসিদ স্ট্যাটাস:', 'Receipt Status:', 'रसीद स्थिति:')} {t.receiptStatus}
                               </span>
                             )}
                           </div>
 
-                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                            <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">12-Digit UTR</p>
-                              <p className="font-mono font-bold text-indigo-800 dark:text-indigo-200 select-all break-all">
-                                {t.utr || '—'}
+                          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 text-xs">
+                            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900 col-span-2 sm:col-span-2">
+                              <div className="flex items-center justify-between gap-1">
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">Transaction ID / UTR</p>
+                                {ticketUtr && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard?.writeText(ticketUtr);
+                                      setCopiedIssueUtrId(t.id);
+                                      setTimeout(() => setCopiedIssueUtrId(null), 1500);
+                                    }}
+                                    className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                  >
+                                    {copiedIssueUtrId === t.id ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                    <span>{copiedIssueUtrId === t.id ? tr(language, 'কপি হয়েছে', 'Copied', 'कॉपी हुआ') : tr(language, 'কপি', 'Copy', 'कॉपी')}</span>
+                                  </button>
+                                )}
+                              </div>
+                              <p className="font-mono font-bold text-indigo-800 dark:text-indigo-200 select-all break-all mt-0.5">
+                                {ticketUtr || '—'}
                               </p>
                             </div>
-                            <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+
+                            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
                               <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'টাকার পরিমাণ', 'Amount Paid', 'भुगतान राशि')}</p>
-                              <p className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                              <p className="font-mono font-bold text-slate-900 dark:text-slate-100 mt-0.5">
                                 {t.paymentAmount ? `₹${t.paymentAmount}` : '—'}
                               </p>
                             </div>
-                            <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পেমেন্ট মাধ্যম', 'Payment App', 'पेमेंट ऐप')}</p>
-                              <p className="font-semibold text-slate-800 dark:text-slate-200">
-                                {t.paymentApp || 'UPI'}
+
+                            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পেমেন্ট অ্যাপ', 'Payment App', 'पेमेंट ऐप')}</p>
+                              <p className="font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
+                                {t.paymentApp || '—'}
                               </p>
                             </div>
-                            <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পেমেন্ট তারিখ', 'Payment Date', 'पेमेंट तारीख')}</p>
-                              <p className="font-mono text-slate-800 dark:text-slate-200">
+
+                            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পেমেন্টের তারিখ', 'Payment Date', 'भुगतान तिथि')}</p>
+                              <p className="font-mono text-slate-800 dark:text-slate-200 mt-0.5">
                                 {t.paymentDate || '—'}
                               </p>
                             </div>
+
+                            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পেমেন্টের সময়', 'Payment Time', 'भुगतान समय')}</p>
+                              <p className="font-mono text-slate-800 dark:text-slate-200 mt-0.5">
+                                {t.paymentTime || '—'}
+                              </p>
+                            </div>
+
+                            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'কে পেমেন্ট করেছে (Paid By)', 'Paid By (Payer)', 'भुगतानकर्ता (Payer)')}</p>
+                              <p className="font-semibold text-emerald-800 dark:text-emerald-300 break-words mt-0.5">
+                                {t.payerName || '—'}
+                              </p>
+                            </div>
+
+                            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'কাকে পেমেন্ট হয়েছে (Payee)', 'Paid To (Payee)', 'प्राप्तकर्ता (Payee)')}</p>
+                              <p className="font-semibold text-indigo-800 dark:text-indigo-300 break-words mt-0.5">
+                                {t.payeeName || '—'}
+                              </p>
+                            </div>
+
+                            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পেমেন্ট স্ট্যাটাস', 'Payment Status', 'भुगतान स्थिति')}</p>
+                              <p className="font-bold text-slate-800 dark:text-slate-200 mt-0.5">
+                                {t.receiptStatus || '—'}
+                              </p>
+                            </div>
+
+                            <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'অর্ডার / পাস ID', 'Order / Pass ID', 'ऑर्डर / पास ID')}</p>
+                              <p className="font-mono font-semibold text-slate-800 dark:text-slate-200 break-all mt-0.5">
+                                {t.orderId || t.streamPassId || '—'}
+                              </p>
+                            </div>
                           </div>
+
+                          {t.rawTextSummary && (
+                            <div className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-indigo-100 dark:border-indigo-900">
+                              <p className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold mb-1">
+                                {tr(language, 'রসিদ থেকে স্ক্যান করা সম্পূর্ণ বিবরণ:', 'Full Extracted Receipt Text:', 'रसीद से पढ़ा गया पूरा विवरण:')}
+                              </p>
+                              <p className="text-[11px] text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
+                                {t.rawTextSummary}
+                              </p>
+                            </div>
+                          )}
 
                           {/* Payment Screenshot Thumbnail */}
                           {t.paymentProofUrl && (
                             <div className="space-y-1.5 pt-1">
                               <p className="text-[11px] font-bold text-indigo-900 dark:text-indigo-300">
-                                {tr(language, 'কাস্টমারের আপলোড করা পেমেন্ট রশিদ / স্ক্রিনশট:', 'Customer Uploaded Receipt / Screenshot:', 'ग्राहक द्वारा अपलोड की गई रसीद:')}
+                                {tr(language, 'কাস্টমারের আপলোড করা পেমেন্ট রসিদ / স্ক্রিনশট:', 'Customer Uploaded Receipt / Screenshot:', 'ग्राहक द्वारा अपलोड की गई रसीद:')}
                               </p>
                               <div className="flex items-center gap-3">
                                 <button
@@ -4344,9 +4795,9 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                                 ...prev,
                                 [t.id]: tr(
                                   language,
-                                  `আপনার দেওয়া UTR (${t.utr || 'পেমেন্ট'}) সফলভাবে যাচাই করা হয়েছে এবং সমাধান সম্পন্ন হয়েছে। ধন্যবাদ!`,
-                                  `Your UTR (${t.utr || 'payment'}) has been verified successfully. Your request has been approved and completed. Thank you!`,
-                                  `आपका UTR (${t.utr || 'पेमेंट'}) सत्यापित हो गया है और समस्या का समाधान कर दिया गया है। धन्यवाद!`
+                                  `আপনার দেওয়া Transaction ID / UTR (${ticketUtr || 'পেমেন্ট'}) সফলভাবে যাচাই করা হয়েছে এবং সমাধান সম্পন্ন হয়েছে। ধন্যবাদ!`,
+                                  `Your Transaction ID / UTR (${ticketUtr || 'payment'}) has been verified successfully. Your request has been approved and completed. Thank you!`,
+                                  `आपका Transaction ID / UTR (${ticketUtr || 'पेमेंट'}) सत्यापित हो गया है और समस्या का समाधान कर दिया गया है। धन्यवाद!`
                                 ),
                               }));
                             }}
@@ -4380,9 +4831,9 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                                 ...prev,
                                 [t.id]: tr(
                                   language,
-                                  'আপনার দেওয়া UTR নম্বরের সাথে ব্যাংক অ্যাকাউন্টে কোনো পেমেন্ট পাওয়া যায়নি। অনুগ্রহ করে সঠিক রসিদ বা UTR দিয়ে নতুন অভিযোগ দিন।',
-                                  'The provided UTR did not match any incoming payment. Please check your banking app and submit with valid proof.',
-                                  'प्रदान किए गए UTR से कोई भुगतान नहीं मिला। कृपया सही रसीद के साथ दोबारा दर्ज करें।'
+                                  'আপনার দেওয়া Transaction ID / UTR নম্বরের সাথে ব্যাংক অ্যাকাউন্টে কোনো পেমেন্ট পাওয়া যায়নি। অনুগ্রহ করে সঠিক রসিদ ও আসল Transaction ID দিয়ে নতুন অভিযোগ দিন।',
+                                  'The provided Transaction ID / UTR did not match any incoming payment. Please verify in your payment app and submit valid proof.',
+                                  'प्रदान किए गए Transaction ID / UTR से कोई भुगतान नहीं मिला। कृपया सही रसीद के साथ दोबारा दर्ज करें।'
                                 ),
                               }));
                             }}
@@ -4403,8 +4854,8 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                           }
                           placeholder={tr(
                             language,
-                            'কাস্টমারকে সমাধানের বার্তা লিখুন (এটি কাস্টমারের অ্যাকাউন্টে দেখা যাবে এবং সরাসরি Gmail-এ নোটিফিকেশন যাবে)...',
-                            'Write resolution note for the customer (will be visible in their Account and sent to their Gmail)...',
+                            'কাস্টমারকে সমাধানের বার্তা লিখুন (এটি কাস্টমারের অ্যাকাউন্টে দেখা যাবে এবং Gmail সেটআপ থাকলে ইমেইল যাবে)...',
+                            'Write resolution note for the customer (shown in their Account and emailed if mail service is configured)...',
                             'ग्राहक को समाधान संदेश लिखें (यह उनके खाते में दिखेगा और Gmail पर जाएगा)...'
                           )}
                           className="w-full px-3.5 py-2 text-xs rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-500"
@@ -4430,7 +4881,7 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                             {updatingIssueId === t.id ? (
                               <>
                                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                <span>{tr(language, 'আপডেট হচ্ছে...', 'Saving & Emailing...', 'अपडेट हो रहा है...')}</span>
+                                <span>{tr(language, 'আপডেট হচ্ছে...', 'Saving...', 'अपडेट हो रहा है...')}</span>
                               </>
                             ) : (
                               <>
@@ -4438,9 +4889,9 @@ export const AppOwnerPanel: React.FC<AppOwnerPanelProps> = ({
                                 <span>
                                   {tr(
                                     language,
-                                    'স্ট্যাটাস সেভ করুন ও Gmail পাঠান',
-                                    'Save Status & Send Gmail to Customer',
-                                    'स्थिति सेव करें व Gmail भेजें'
+                                    'স্ট্যাটাস সেভ করুন ও উত্তর পাঠান',
+                                    'Save Status & Send Reply',
+                                    'स्थिति सेव करें व उत्तर भेजें'
                                   )}
                                 </span>
                               </>

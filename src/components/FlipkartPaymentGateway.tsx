@@ -22,6 +22,7 @@ import {
   Image as ImageIcon,
   Upload,
   Loader2,
+  RefreshCw,
 } from 'lucide-react';
 
 export interface FlipkartPaymentGatewayProps {
@@ -90,47 +91,95 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
   const [localUtrError, setLocalUtrError] = useState<string>('');
   const [extractingUtr, setExtractingUtr] = useState(false);
   const [ocrFeedback, setOcrFeedback] = useState<{ type: 'success' | 'warning' | 'error'; msg: string } | null>(null);
+  const [extractedSummary, setExtractedSummary] = useState<{
+    utr: string;
+    amount: number;
+    paymentApp: string;
+    date: string;
+    time: string;
+    status: string;
+    payee: string;
+    payer: string;
+    orderId: string;
+  } | null>(null);
+  const [lastScannedFile, setLastScannedFile] = useState<File | null>(null);
   const screenshotInputRef = useRef<HTMLInputElement>(null);
 
-  const handleScreenshotUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const runGatewayOcr = async (file: File) => {
     setExtractingUtr(true);
     setOcrFeedback(null);
     setLocalUtrError('');
     try {
       const details = await extractPaymentDetailsFromImage(file);
+      setExtractedSummary({
+        utr: details.utr,
+        amount: details.amount,
+        paymentApp: details.paymentApp,
+        date: details.date,
+        time: details.time,
+        status: details.status,
+        payee: details.payee,
+        payer: details.payer,
+        orderId: details.orderId,
+      });
+
       if (details.utr) {
         onUpiRefChange(details.utr);
+        const extraParts = [
+          details.amount > 0 ? `₹${details.amount}` : '',
+          details.paymentApp || '',
+          details.payer || '',
+          details.payee || '',
+          details.status || '',
+          details.date || '',
+          details.time || '',
+        ].filter(Boolean);
         setOcrFeedback({
           type: 'success',
-          msg: `✓ ${tr(language, 'স্ক্রিনশট থেকে UTR পাওয়া গেছে:', 'UTR auto-filled from screenshot:', 'स्क्रीनशॉट से UTR मिला:')} ${details.utr}${details.amount > 0 ? ` (₹${details.amount})` : ''}`,
+          msg: `✓ ${tr(language, 'রসিদ থেকে Transaction ID / UTR ও পেমেন্ট তথ্য বসে গেছে:', 'Transaction ID / UTR & receipt details auto-filled:', 'रसीद से Transaction ID / UTR व विवरण ऑटो-भर गया:')} ${details.utr}${extraParts.length ? ` (${extraParts.join(' · ')})` : ''}`,
         });
       } else {
+        const anyInfo = details.amount > 0 || details.payee || details.payer || details.date || details.paymentApp;
         setOcrFeedback({
           type: 'warning',
-          msg: tr(
-            language,
-            'স্ক্রিনশটে স্পষ্ট 12-সংখ্যার UTR পাওয়া যায়নি। অনুগ্রহ করে নিচে টাইপ করুন।',
-            'Could not detect a clear 12-digit UTR in screenshot. Please enter it below.',
-            'स्क्रीनशॉट में 12-अंकों का स्पष्ट UTR नहीं मिला। कृपया नीचे टाइप करें।'
-          ),
+          msg: anyInfo
+            ? tr(
+                language,
+                'পেমেন্টের কিছু তথ্য পাওয়া গেছে, তবে স্পষ্ট Transaction ID / UTR নম্বরটি নিচের ঘরে লিখে দিন।',
+                'Some receipt details were detected, please verify or type the Transaction ID / UTR below.',
+                'कुछ विवरण मिला है, कृपया नीचे Transaction ID / UTR दर्ज करें।'
+              )
+            : tr(
+                language,
+                'স্ক্রিনশটে স্পষ্ট Transaction ID / UTR পাওয়া যায়নি। অনুগ্রহ করে নিচের ঘরে লিখে দিন।',
+                'Could not detect a clear Transaction ID / UTR in screenshot. Please enter it below.',
+                'स्क्रीनशॉट में स्पष्ट Transaction ID / UTR नहीं मिला। कृपया नीचे टाइप करें।'
+              ),
         });
       }
-    } catch {
+    } catch (err: any) {
       setOcrFeedback({
         type: 'error',
-        msg: tr(
-          language,
-          'রশিদ স্ক্যান করতে সমস্যা হয়েছে। অনুগ্রহ করে নিচে UTR নম্বরটি লিখুন।',
-          'Could not read receipt image. Please enter UTR manually below.',
-          'स्क्रीनशॉट पढ़ने में त्रुटि। कृपया नीचे UTR मैन्युअल रूप से दर्ज करें।'
-        ),
+        msg:
+          err?.message ||
+          tr(
+            language,
+            'রসিদ স্ক্যান করতে সমস্যা হয়েছে। আবার চেষ্টা করুন বা নিচে UTR লিখুন।',
+            'Could not read receipt image right now. Please retry or enter UTR manually below.',
+            'स्क्रीनशॉट पढ़ने में त्रुटि। कृपया पुनः प्रयास करें या नीचे UTR दर्ज करें।'
+          ),
       });
     } finally {
       setExtractingUtr(false);
-      if (screenshotInputRef.current) screenshotInputRef.current.value = '';
     }
+  };
+
+  const handleScreenshotUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (screenshotInputRef.current) screenshotInputRef.current.value = '';
+    if (!file) return;
+    setLastScannedFile(file);
+    await runGatewayOcr(file);
   };
 
   // Normalize UPI ID (if missing or empty, use phonepe number format or fallback)
@@ -300,11 +349,11 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
       {/* 2. Payment Modes Selector (Flipkart Radio Buttons: UPI vs COD) */}
       {showCodOption && codEnabled && onPaymentModeChange && (
         <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50 p-3 sm:p-4">
-          <div className="grid grid-cols-2 gap-2 sm:gap-3">
+          <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
               onClick={() => onPaymentModeChange('UPI')}
-              className={`flex items-center justify-between p-3 rounded-xl border text-left transition-all ${
+              className={`w-full h-full min-h-[60px] flex items-center justify-between p-3 rounded-xl border text-left transition-all cursor-pointer ${
                 paymentMode === 'UPI'
                   ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-600 dark:border-blue-500 ring-2 ring-blue-500/30 text-blue-950 dark:text-blue-100 font-bold shadow-xs'
                   : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800'
@@ -338,7 +387,7 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
             <button
               type="button"
               onClick={() => onPaymentModeChange('COD')}
-              className={`flex items-center justify-between p-3 rounded-xl border text-left transition-all ${
+              className={`w-full h-full min-h-[60px] flex items-center justify-between p-3 rounded-xl border text-left transition-all cursor-pointer ${
                 paymentMode === 'COD'
                   ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-600 dark:border-blue-500 ring-2 ring-blue-500/30 text-blue-950 dark:text-blue-100 font-bold shadow-xs'
                   : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800'
@@ -436,7 +485,7 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
               <button
                 type="button"
                 onClick={() => triggerAppPayment('phonepe')}
-                className={`relative flex flex-col items-center justify-center p-3 rounded-xl border transition-all text-center group cursor-pointer active:scale-95 ${
+                className={`relative w-full h-full min-h-[96px] flex flex-col items-center justify-center p-3 rounded-xl border transition-all text-center group cursor-pointer active:scale-95 ${
                   activeTab === 'phonepe'
                     ? 'bg-purple-50/90 dark:bg-purple-950/50 border-purple-500 ring-2 ring-purple-400/30 shadow-xs'
                     : 'bg-white dark:bg-slate-950/60 border-slate-200 dark:border-slate-700 hover:bg-purple-50/40 dark:hover:bg-purple-950/30 hover:border-purple-300'
@@ -460,7 +509,7 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
               <button
                 type="button"
                 onClick={() => triggerAppPayment('gpay')}
-                className={`flex flex-col items-center justify-center p-3 rounded-xl border transition-all text-center group cursor-pointer active:scale-95 ${
+                className={`w-full h-full min-h-[96px] flex flex-col items-center justify-center p-3 rounded-xl border transition-all text-center group cursor-pointer active:scale-95 ${
                   activeTab === 'gpay'
                     ? 'bg-blue-50/90 dark:bg-blue-950/50 border-blue-500 ring-2 ring-blue-400/30 shadow-xs'
                     : 'bg-white dark:bg-slate-950/60 border-slate-200 dark:border-slate-700 hover:bg-blue-50/40 dark:hover:bg-blue-950/30 hover:border-blue-300'
@@ -482,7 +531,7 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
               <button
                 type="button"
                 onClick={() => triggerAppPayment('paytm')}
-                className={`flex flex-col items-center justify-center p-3 rounded-xl border transition-all text-center group cursor-pointer active:scale-95 ${
+                className={`w-full h-full min-h-[96px] flex flex-col items-center justify-center p-3 rounded-xl border transition-all text-center group cursor-pointer active:scale-95 ${
                   activeTab === 'paytm'
                     ? 'bg-sky-50/90 dark:bg-sky-950/50 border-sky-500 ring-2 ring-sky-400/30 shadow-xs'
                     : 'bg-white dark:bg-slate-950/60 border-slate-200 dark:border-slate-700 hover:bg-sky-50/40 dark:hover:bg-sky-950/30 hover:border-sky-300'
@@ -503,7 +552,7 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
               <button
                 type="button"
                 onClick={() => triggerAppPayment('other')}
-                className={`flex flex-col items-center justify-center p-3 rounded-xl border transition-all text-center group cursor-pointer active:scale-95 ${
+                className={`w-full h-full min-h-[96px] flex flex-col items-center justify-center p-3 rounded-xl border transition-all text-center group cursor-pointer active:scale-95 ${
                   activeTab === 'qr'
                     ? 'bg-emerald-50/90 dark:bg-emerald-950/50 border-emerald-500 ring-2 ring-emerald-400/30 shadow-xs'
                     : 'bg-white dark:bg-slate-950/60 border-slate-200 dark:border-slate-700 hover:bg-emerald-50/40 dark:hover:bg-emerald-950/30 hover:border-emerald-300'
@@ -531,54 +580,58 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
 
           {/* B. Dynamic UPI Scanner & Verified Payee Details Box */}
           <div className="p-4 sm:p-5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/90 dark:border-slate-700 space-y-4">
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 border-b border-slate-200/70 dark:border-slate-700 pb-3">
-              <div className="flex items-center gap-2 min-w-0">
-                <div className="w-8 h-8 rounded-lg bg-blue-100 dark:bg-blue-950/70 text-blue-700 dark:text-blue-400 flex items-center justify-center shrink-0">
+            <div className="space-y-3 border-b border-slate-200/70 dark:border-slate-700 pb-3.5">
+              <div className="flex items-center gap-3 w-full min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-blue-100 dark:bg-blue-950/70 text-blue-700 dark:text-blue-400 flex items-center justify-center shrink-0">
                   <QrCode className="w-4 h-4" />
                 </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate flex items-center gap-1.5">
-                    <span>{cleanName}</span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-1.5">
+                    <span className="truncate">{cleanName}</span>
                     {merchantVerified && (
-                      <span className="text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-950/60 font-bold px-1.5 py-0.2 rounded">
+                      <span className="text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-950/60 font-bold px-2 py-0.5 rounded-md shrink-0">
                         {tr(language, 'যাচাইকৃত', 'Verified', 'सत्यापित')}
                       </span>
                     )}
                   </p>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                  <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 font-mono truncate">
                     {cleanUpi}
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="grid grid-cols-2 gap-2.5 w-full">
                 <button
                   type="button"
                   onClick={handleCopyUpi}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shadow-2xs"
+                  className="w-full h-11 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 transition-all shadow-sm cursor-pointer text-center active:scale-[0.98]"
                 >
                   {copiedUpi ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   ) : (
-                    <Copy className="w-3.5 h-3.5" />
+                    <Copy className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
                   )}
-                  <span>
+                  <span className="truncate">
                     {copiedUpi
-                      ? tr(language, 'কপি হয়েছে', 'Copied', 'कॉपी हो गया')
-                      : tr(language, 'UPI আইডি কপি করুন', 'Copy UPI ID', 'UPI ID कॉपी करें')}
+                      ? tr(language, 'UPI কপি হয়েছে', 'UPI Copied', 'UPI कॉपी हुआ')
+                      : tr(language, 'UPI আইডি কপি', 'Copy UPI ID', 'UPI ID कॉपी')}
                   </span>
                 </button>
                 <button
                   type="button"
                   onClick={handleCopyAmount}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shadow-2xs"
+                  className="w-full h-11 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 transition-all shadow-sm cursor-pointer text-center active:scale-[0.98]"
                 >
                   {copiedAmount ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   ) : (
-                    <Copy className="w-3.5 h-3.5" />
+                    <Copy className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   )}
-                  <span>₹{amount}</span>
+                  <span className="truncate">
+                    {copiedAmount
+                      ? tr(language, `₹${amount} কপি হয়েছে`, `₹${amount} Copied`, `₹${amount} कॉपी हुआ`)
+                      : tr(language, `টাকা কপি (₹${amount})`, `Copy (₹${amount})`, `राशि कॉपी (₹${amount})`)}
+                  </span>
                 </button>
               </div>
             </div>
@@ -587,29 +640,32 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
             <div className="flex flex-col items-center justify-center p-3 sm:p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl space-y-3">
               {/* Optional Toggle if shop/owner has physical counter QR image */}
               {qrImageUrl && (
-                <div className="inline-flex p-1 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-300">
+                <div className="w-full grid grid-cols-2 gap-2 p-1.5 bg-slate-100 dark:bg-slate-800 rounded-xl border border-slate-200/80 dark:border-slate-700/80 text-xs font-semibold text-slate-700 dark:text-slate-300">
                   <button
                     type="button"
                     onClick={() => setUseUploadedQr(false)}
-                    className={`px-3 py-1 rounded-md transition-all ${
+                    className={`w-full h-11 px-2.5 py-2 rounded-lg transition-all flex items-center justify-center gap-2 text-center text-xs font-bold cursor-pointer ${
                       !useUploadedQr
-                        ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-2xs font-bold'
-                        : 'text-slate-600 dark:text-slate-400'
+                        ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-sm border border-slate-200/90 dark:border-slate-700'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                     }`}
                   >
-                    {tr(language, `অটো অ্যামাউন্ট QR (₹${amount})`, `Auto Amount QR (₹${amount})`, `ऑटो राशि QR (₹${amount})`)}
+                    <QrCode className="w-4 h-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                    <span className="truncate">
+                      {tr(language, `অটো QR (₹${amount})`, `Auto QR (₹${amount})`, `ऑटो QR (₹${amount})`)}
+                    </span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setUseUploadedQr(true)}
-                    className={`px-3 py-1 rounded-md transition-all flex items-center gap-1 ${
+                    className={`w-full h-11 px-2.5 py-2 rounded-lg transition-all flex items-center justify-center gap-2 text-center text-xs font-bold cursor-pointer ${
                       useUploadedQr
-                        ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-2xs font-bold'
-                        : 'text-slate-600 dark:text-slate-400'
+                        ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 shadow-sm border border-slate-200/90 dark:border-slate-700'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                     }`}
                   >
-                    <ImageIcon className="w-3 h-3" />
-                    <span>{tr(language, 'কাউন্টার QR', 'Counter QR', 'काउंटर QR')}</span>
+                    <ImageIcon className="w-4 h-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                    <span className="truncate">{tr(language, 'কাউন্টার QR', 'Counter QR', 'काउंटर QR')}</span>
                   </button>
                 </div>
               )}
@@ -635,14 +691,17 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
                 )}
 
                 {/* Subtitle Badge */}
-                <div className="mt-2 text-center">
-                  <span className="text-[11px] font-mono font-bold text-slate-900 bg-slate-100 px-2.5 py-1 rounded-md border border-slate-200">
-                    {tr(
-                      language,
-                      'PhonePe, GPay, Paytm, BHIM বা যেকোনো UPI অ্যাপ দিয়ে স্ক্যান করুন',
-                      'Scan with PhonePe, GPay, Paytm, BHIM or any UPI app',
-                      'PhonePe, GPay, Paytm, BHIM या किसी भी UPI ऐप से स्कैन करें'
-                    )}
+                <div className="mt-2.5 flex justify-center">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-white bg-gradient-to-r from-indigo-600 via-blue-600 to-emerald-600 px-3 py-1 rounded-lg shadow-xs">
+                    <QrCode className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {tr(
+                        language,
+                        'যেকোনো UPI অ্যাপ দিয়ে স্ক্যান করুন',
+                        'Scan with any UPI app',
+                        'किसी भी UPI ऐप से स्कैन करें'
+                      )}
+                    </span>
                   </span>
                 </div>
               </div>
@@ -684,9 +743,9 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
               <label className="block text-xs font-extrabold text-slate-900 dark:text-slate-100">
                 {tr(
                   language,
-                  'পেমেন্টের পর 12-সংখ্যার UTR / Transaction ID লিখুন:',
-                  'Enter 12-digit UTR / UPI Transaction ID:',
-                  'भुगतान के बाद 12-अंकों का UTR / Transaction ID दर्ज करें:'
+                  'পেমেন্টের পর Transaction ID / UTR নম্বর লিখুন:',
+                  'Enter Transaction ID / UTR Number:',
+                  'भुगतान के बाद Transaction ID / UTR दर्ज करें:'
                 )}
               </label>
               <button
@@ -723,7 +782,7 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
                 {extractingUtr ? (
                   <>
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>{tr(language, 'UTR রিড হচ্ছে...', 'Scanning Receipt...', 'स्कैन हो रहा है...')}</span>
+                    <span>{tr(language, 'রসিদ স্ক্যান হচ্ছে...', 'Scanning Receipt...', 'स्कैन हो रहा है...')}</span>
                   </>
                 ) : (
                   <>
@@ -736,7 +795,7 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
 
             {ocrFeedback && (
               <div
-                className={`p-2.5 rounded-xl text-xs flex items-center gap-2 ${
+                className={`p-2.5 rounded-xl text-xs flex flex-wrap items-center justify-between gap-2 ${
                   ocrFeedback.type === 'success'
                     ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
                     : ocrFeedback.type === 'warning'
@@ -744,14 +803,87 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
                     : 'bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300 border border-red-200 dark:border-red-800'
                 }`}
               >
-                {ocrFeedback.type === 'success' ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 shrink-0" />
+                <div className="flex items-center gap-2 flex-1 min-w-0">
+                  {ocrFeedback.type === 'success' ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span className="leading-relaxed">{ocrFeedback.msg}</span>
+                </div>
+                {lastScannedFile && !extractingUtr && (
+                  <button
+                    type="button"
+                    onClick={() => void runGatewayOcr(lastScannedFile)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-slate-800 border border-current text-[11px] font-bold cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>{tr(language, 'আবার স্ক্যান', 'Retry', 'पुनः स्कैन')}</span>
+                  </button>
                 )}
-                <span>{ocrFeedback.msg}</span>
               </div>
             )}
+
+            {extractedSummary &&
+              (extractedSummary.utr ||
+                extractedSummary.amount > 0 ||
+                extractedSummary.payer ||
+                extractedSummary.payee ||
+                extractedSummary.paymentApp ||
+                extractedSummary.date ||
+                extractedSummary.time ||
+                extractedSummary.status) && (
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                  {extractedSummary.amount > 0 && (
+                    <div>
+                      <span className="block text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'পরিমাণ:', 'Amount:', 'राशि:')}</span>
+                      <span className="font-mono font-bold text-slate-900 dark:text-slate-100">₹{extractedSummary.amount}</span>
+                    </div>
+                  )}
+                  {extractedSummary.paymentApp && (
+                    <div>
+                      <span className="block text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'অ্যাপ:', 'App:', 'ऐप:')}</span>
+                      <span className="font-bold text-slate-900 dark:text-slate-100">{extractedSummary.paymentApp}</span>
+                    </div>
+                  )}
+                  {extractedSummary.payer && (
+                    <div>
+                      <span className="block text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'প্রেরক (Payer):', 'Paid By:', 'भुगतानकर्ता:')}</span>
+                      <span className="font-semibold text-slate-900 dark:text-slate-100 break-words">{extractedSummary.payer}</span>
+                    </div>
+                  )}
+                  {extractedSummary.payee && (
+                    <div>
+                      <span className="block text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'প্রাপক (Payee):', 'Paid To:', 'प्राप्तकर्ता:')}</span>
+                      <span className="font-semibold text-slate-900 dark:text-slate-100 break-words">{extractedSummary.payee}</span>
+                    </div>
+                  )}
+                  {extractedSummary.date && (
+                    <div>
+                      <span className="block text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'তারিখ:', 'Date:', 'तिथि:')}</span>
+                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{extractedSummary.date}</span>
+                    </div>
+                  )}
+                  {extractedSummary.time && (
+                    <div>
+                      <span className="block text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'সময়:', 'Time:', 'समय:')}</span>
+                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{extractedSummary.time}</span>
+                    </div>
+                  )}
+                  {extractedSummary.status && (
+                    <div>
+                      <span className="block text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'স্ট্যাটাস:', 'Status:', 'स्थिति:')}</span>
+                      <span className="font-bold text-emerald-700 dark:text-emerald-400">{extractedSummary.status}</span>
+                    </div>
+                  )}
+                  {extractedSummary.orderId && (
+                    <div>
+                      <span className="block text-slate-500 dark:text-slate-400 font-semibold">{tr(language, 'রেফ/অর্ডার ID:', 'Ref / Order ID:', 'ऑर्डर ID:')}</span>
+                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 break-all">{extractedSummary.orderId}</span>
+                    </div>
+                  )}
+                </div>
+              )}
 
             <div className="relative">
               <input
@@ -763,9 +895,9 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
                 }}
                 placeholder={tr(
                   language,
-                  'পেমেন্ট অ্যাপের ১২ সংখ্যার UTR / Transaction ID লিখুন',
-                  'Enter 12-digit UTR / Transaction ID from your payment app',
-                  'अपने पेमेंट ऐप से 12 अंकों का UTR / Transaction ID दर्ज करें'
+                  'পেমেন্ট অ্যাপের Transaction ID / UTR লিখুন',
+                  'Enter Transaction ID / UTR from your payment app',
+                  'अपने पेमेंट ऐप से Transaction ID / UTR दर्ज करें'
                 )}
                 className="w-full px-3.5 py-3 text-xs sm:text-sm font-mono tracking-wider bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all placeholder:text-slate-400 placeholder:font-sans"
               />
@@ -787,9 +919,9 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
                   <span>
                     {tr(
                       language,
-                      '১২-সংখ্যার UTR / রেফারেন্স আইডি যেভাবে পাবেন:',
-                      'How to find your 12-digit UTR / Reference ID:',
-                      '12-अंकों का UTR / रेफरेंस नंबर कैसे खोजें:'
+                      'Transaction ID / UTR যেভাবে পাবেন:',
+                      'How to find your Transaction ID / UTR:',
+                      'Transaction ID / UTR कैसे खोजें:'
                     )}
                   </span>
                 </p>
@@ -798,9 +930,9 @@ export const FlipkartPaymentGateway: React.FC<FlipkartPaymentGatewayProps> = ({
                     <strong>PhonePe:</strong>{' '}
                     {tr(
                       language,
-                      'History > পেমেন্টে ক্লিক করুন > "UTR: 12-সংখ্যার নম্বর" দেখুন',
-                      'History > Click Transaction > View "UTR: 12-digit number"',
-                      'History > ट्रांजैक्शन पर क्लिक करें > "UTR: 12-अंक नंबर" देखें'
+                      'History > পেমেন্টে ক্লিক করুন > "UTR / Transaction ID" দেখুন',
+                      'History > Click Transaction > View "UTR / Transaction ID"',
+                      'History > ट्रांजैक्शन पर क्लिक करें > "UTR / Transaction ID" देखें'
                     )}
                   </li>
                   <li>

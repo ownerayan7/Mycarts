@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { ChevronLeft, ChevronRight, Globe } from 'lucide-react';
 import type { Language } from '../types';
-import { t } from '../i18n';
+import { t, tr } from '../i18n';
 import { INDIAN_LANGUAGES } from '../locales/indianLanguages';
 
 interface LanguageBarProps {
@@ -59,7 +59,7 @@ export const LanguageBar: React.FC<LanguageBarProps> = ({
       <button
         type="button"
         onClick={() => scrollByAmount(-1)}
-        aria-label="Scroll languages left"
+        aria-label={tr(language, 'বামে ভাষা দেখুন', 'Scroll languages left', 'बाईं ओर भाषाएं देखें')}
         className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-700 shrink-0 cursor-pointer"
       >
         <ChevronLeft className="w-3.5 h-3.5" />
@@ -99,7 +99,7 @@ export const LanguageBar: React.FC<LanguageBarProps> = ({
       <button
         type="button"
         onClick={() => scrollByAmount(1)}
-        aria-label="Scroll languages right"
+        aria-label={tr(language, 'ডানে ভাষা দেখুন', 'Scroll languages right', 'दाईं ओर भाषाएं देखें')}
         className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-700 shrink-0 cursor-pointer"
       >
         <ChevronRight className="w-3.5 h-3.5" />

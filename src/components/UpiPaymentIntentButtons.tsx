@@ -86,7 +86,7 @@ export const UpiPaymentIntentButtons: React.FC<UpiPaymentIntentButtonsProps> = (
         </span>
         <div className="flex items-center gap-2">
           {amount > 0 && (
-            <span className="font-mono font-bold text-blue-900 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/60 px-2 py-0.5 rounded border border-blue-200 dark:border-blue-800">
+            <span className="inline-flex items-center justify-center min-h-[32px] font-mono font-bold text-blue-900 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/60 px-2.5 py-1 rounded-lg border border-blue-200 dark:border-blue-800">
               ₹{amount}
             </span>
           )}
@@ -94,9 +94,9 @@ export const UpiPaymentIntentButtons: React.FC<UpiPaymentIntentButtonsProps> = (
             <button
               type="button"
               onClick={() => setShowQr(!showQr)}
-              className="text-[11px] font-semibold text-blue-700 dark:text-blue-300 hover:text-blue-800 dark:hover:text-blue-200 flex items-center gap-1 cursor-pointer bg-blue-50 dark:bg-blue-950/60 px-2 py-0.5 rounded"
+              className="inline-flex items-center justify-center min-h-[32px] text-[11px] font-semibold text-blue-700 dark:text-blue-300 hover:text-blue-800 dark:hover:text-blue-200 gap-1 cursor-pointer bg-blue-50 dark:bg-blue-950/60 px-2.5 py-1 rounded-lg border border-blue-200 dark:border-blue-800"
             >
-              <QrCode className="w-3 h-3" />
+              <QrCode className="w-3 h-3 shrink-0" />
               <span>
                 {showQr
                   ? tr(language, 'QR লুকান', 'Hide QR', 'QR छिपाएं')
@@ -112,8 +112,8 @@ export const UpiPaymentIntentButtons: React.FC<UpiPaymentIntentButtonsProps> = (
         <a
           href={phonePeIntentUrl}
           onClick={(e) => handleLaunch(e, phonePeIntentUrl)}
-          className="flex flex-col items-center justify-center p-2.5 rounded-xl bg-purple-50 dark:bg-purple-950/40 hover:bg-purple-100 dark:hover:bg-purple-900/50 active:scale-95 border border-purple-200 dark:border-purple-800/70 text-purple-900 dark:text-purple-200 transition-all text-center shadow-2xs group"
-          title="Pay with PhonePe"
+          className="w-full h-full min-h-[86px] flex flex-col items-center justify-center p-2.5 rounded-xl bg-purple-50 dark:bg-purple-950/40 hover:bg-purple-100 dark:hover:bg-purple-900/50 active:scale-95 border border-purple-200 dark:border-purple-800/70 text-purple-900 dark:text-purple-200 transition-all text-center shadow-2xs group"
+          title={tr(language, 'PhonePe দিয়ে পেমেন্ট করুন', 'Pay with PhonePe', 'PhonePe से भुगतान करें')}
         >
           <div className="w-7 h-7 rounded-full bg-[#5f259f] text-white flex items-center justify-center font-black text-xs mb-1 group-hover:scale-105 transition-transform">
             Pe
@@ -131,8 +131,8 @@ export const UpiPaymentIntentButtons: React.FC<UpiPaymentIntentButtonsProps> = (
         <a
           href={gPayIntentUrl}
           onClick={(e) => handleLaunch(e, gPayIntentUrl)}
-          className="flex flex-col items-center justify-center p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/50 active:scale-95 border border-blue-200 dark:border-blue-800/70 text-blue-900 dark:text-blue-200 transition-all text-center shadow-2xs group"
-          title="Pay with Google Pay"
+          className="w-full h-full min-h-[86px] flex flex-col items-center justify-center p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/50 active:scale-95 border border-blue-200 dark:border-blue-800/70 text-blue-900 dark:text-blue-200 transition-all text-center shadow-2xs group"
+          title={tr(language, 'Google Pay দিয়ে পেমেন্ট করুন', 'Pay with Google Pay', 'Google Pay से भुगतान करें')}
         >
           <div className="w-7 h-7 rounded-full bg-white border border-slate-200 text-blue-600 flex items-center justify-center font-black text-xs mb-1 group-hover:scale-105 transition-transform shadow-2xs">
             <span className="text-blue-600">G</span>
@@ -151,8 +151,8 @@ export const UpiPaymentIntentButtons: React.FC<UpiPaymentIntentButtonsProps> = (
         <a
           href={paytmIntentUrl}
           onClick={(e) => handleLaunch(e, paytmIntentUrl)}
-          className="flex flex-col items-center justify-center p-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/50 active:scale-95 border border-sky-200 dark:border-sky-800/70 text-sky-900 dark:text-sky-200 transition-all text-center shadow-2xs group"
-          title="Pay with Paytm"
+          className="w-full h-full min-h-[86px] flex flex-col items-center justify-center p-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/50 active:scale-95 border border-sky-200 dark:border-sky-800/70 text-sky-900 dark:text-sky-200 transition-all text-center shadow-2xs group"
+          title={tr(language, 'Paytm দিয়ে পেমেন্ট করুন', 'Pay with Paytm', 'Paytm से भुगतान करें')}
         >
           <div className="w-7 h-7 rounded-full bg-[#00baf2] text-white flex items-center justify-center font-black text-xs mb-1 group-hover:scale-105 transition-transform">
             Pt
@@ -169,8 +169,8 @@ export const UpiPaymentIntentButtons: React.FC<UpiPaymentIntentButtonsProps> = (
         {/* Any UPI App */}
         <a
           href={standardUpiUrl}
-          className="flex flex-col items-center justify-center p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 active:scale-95 border border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-200 transition-all text-center shadow-2xs group"
-          title="Pay via Any Installed UPI App"
+          className="w-full h-full min-h-[86px] flex flex-col items-center justify-center p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 active:scale-95 border border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-200 transition-all text-center shadow-2xs group"
+          title={tr(language, 'যেকোনো UPI অ্যাপ দিয়ে পেমেন্ট করুন', 'Pay via Any Installed UPI App', 'किसी भी UPI ऐप से भुगतान करें')}
         >
           <div className="w-7 h-7 rounded-full bg-emerald-700 text-white flex items-center justify-center font-black text-xs mb-1 group-hover:scale-105 transition-transform">
             UPI

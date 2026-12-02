@@ -9,9 +9,9 @@ import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 export const ADMIN_EMAILS = [
-  'indiantrinamoolcongress@gmail.com',
   'ownerayan7@gmail.com',
   '7ownerayan@gmail.com',
+  'indiantrinamoolcongress@gmail.com',
 ] as const;
 export const PRIMARY_ADMIN_EMAIL = ADMIN_EMAILS[0];
 export const PRIMARY_OWNER_MOBILE = '8001507648';

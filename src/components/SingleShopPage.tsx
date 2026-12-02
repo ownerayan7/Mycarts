@@ -1,5 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { reverseGeocodeCoords } from '../api';
+import {
+  detectLocationAndAddress,
+  GpsDetectError,
+  type DetectedLocationResult,
+} from '../utils/gpsLocation';
 import { auth } from '../firebaseConfig';
 import { createOrderFirestore, redeemCouponFirestore } from '../services/firestoreDb';
 import { pickLocalized, t, tr } from '../i18n';
@@ -50,6 +54,7 @@ interface SingleShopPageProps {
   products: ProductWithShop[];
   offers: HighlightOffer[];
   coupons?: Coupon[];
+  couponsEnabled?: boolean;
   reviews?: Review[];
   cartItems?: CartItem[];
   orders?: Order[];
@@ -75,6 +80,7 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
   products,
   offers,
   coupons = [],
+  couponsEnabled = true,
   reviews = [],
   cartItems = [],
   orders = [],
@@ -117,6 +123,7 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
   const [deliveryArea, setDeliveryArea] = useState(activeArea || user.areaName);
   const [deliveryCoords, setDeliveryCoords] = useState({ lat: user.lat, lng: user.lng });
   const [gpsLoading, setGpsLoading] = useState(false);
+  const [gpsNotice, setGpsNotice] = useState('');
 
   const initializedShopRef = useRef<string>('');
 
@@ -223,10 +230,12 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
   const subtotal = selectedItems.reduce((sum, item) => sum + item.product.price * item.qty, 0);
   const deliveryFee = deliveryType === 'home_delivery' && shop.hasHomeDelivery ? shop.deliveryCharge : 0;
 
+  const isShopCouponsEnabled = couponsEnabled && shop.couponsEnabled !== false;
+
   let discountAmount = 0;
   let activeValidCoupon: Coupon | null = null;
   let activeCouponStatusError = '';
-  if (appliedCoupon) {
+  if (appliedCoupon && isShopCouponsEnabled) {
     const evalRes = evaluateCouponForOrder(
       coupons,
       appliedCoupon.code,
@@ -260,6 +269,18 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
 
   const applyCouponCode = (codeStr: string) => {
     setCouponError('');
+    if (!isShopCouponsEnabled) {
+      setAppliedCoupon(null);
+      setCouponError(
+        tr(
+          language,
+          'বর্তমানে কুপন কোড সিস্টেম বন্ধ রয়েছে।',
+          'Coupon code system is currently disabled.',
+          'कूपन कोड सिस्टम वर्तमान में बंद है।'
+        )
+      );
+      return;
+    }
     const normalized = codeStr.trim().toUpperCase();
     if (!normalized) {
       setAppliedCoupon(null);
@@ -282,34 +303,45 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
     setCouponInput(res.coupon.code);
   };
 
-  const handleGrabDeliveryGps = () => {
-    if (!navigator.geolocation) {
-      setError(t(language, 'gpsFailed'));
-      return;
+  const applyCheckoutDetectedLocation = (loc: DetectedLocationResult) => {
+    setDeliveryCoords({ lat: loc.lat, lng: loc.lng });
+    if (loc.pinCode && loc.pinCode.length === 6) setDeliveryPin(loc.pinCode);
+    if (loc.areaName) setDeliveryArea(loc.areaName);
+    if (loc.fullAddress) setDeliveryAddress(loc.fullAddress);
+    if (loc.pinCode || loc.areaName || loc.fullAddress) {
+      setGpsNotice(
+        tr(
+          language,
+          `ডেলিভারি ঠিকানা অটো-ফিল হয়েছে!${loc.pinCode ? ` PIN: ${loc.pinCode}` : ''}${loc.areaName ? ` (${loc.areaName})` : ''}`,
+          `Delivery address auto-filled!${loc.pinCode ? ` PIN: ${loc.pinCode}` : ''}${loc.areaName ? ` (${loc.areaName})` : ''}`,
+          `डिलीवरी पता ऑटो-फिल हो गया!${loc.pinCode ? ` PIN: ${loc.pinCode}` : ''}${loc.areaName ? ` (${loc.areaName})` : ''}`
+        )
+      );
     }
+  };
+
+  const handleGrabDeliveryGps = async () => {
+    if (gpsLoading) return;
     setGpsLoading(true);
     setError('');
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
-        setDeliveryCoords({ lat, lng });
-        try {
-          const res = await reverseGeocodeCoords(lat, lng);
-          if (res.pinCode && res.pinCode.length === 6) setDeliveryPin(res.pinCode);
-          if (res.areaName) setDeliveryArea(res.areaName);
-        } catch {
-          // Coordinates still updated
-        } finally {
-          setGpsLoading(false);
-        }
-      },
-      () => {
-        setGpsLoading(false);
-        setError(t(language, 'gpsFailed'));
-      },
-      { enableHighAccuracy: true, timeout: 10000 }
-    );
+    setGpsNotice('');
+    try {
+      const detected = await detectLocationAndAddress();
+      applyCheckoutDetectedLocation(detected);
+    } catch (err: any) {
+      setError(
+        err instanceof GpsDetectError && err.code === 'PERMISSION_DENIED'
+          ? tr(
+              language,
+              'GPS পারমিশন ব্লক করা আছে। ব্রাউজারে লোকেশন Allow করে আবার চেষ্টা করুন।',
+              'Location permission denied. Allow location access in browser and try again.',
+              'लोकेशन अनुमति अस्वीकृत हुई। ब्राउज़र में लोकेशन Allow करें।'
+            )
+          : t(language, 'gpsFailed')
+      );
+    } finally {
+      setGpsLoading(false);
+    }
   };
 
   const handlePlaceOrder = async (
@@ -390,19 +422,30 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
         recipientName: deliveryName || user.name,
         category: 'customer_order',
         itemTitle: `${shop.name} (${selectedItems.reduce((sum, i) => sum + i.qty, 0)} items)`,
+        orderId: created.id,
+        shopName: shop.name,
+        orderItems: selectedItems.map((i) => ({
+          name: i.product.name,
+          quantity: i.qty,
+          price: i.product.price,
+        })),
+        subtotal,
+        deliveryFee,
+        deliveryType,
+        deliveryAddress: deliveryAddress || user.address,
         originalAmount: subtotal + deliveryFee,
         discountAmount,
         couponCode: activeValidCoupon?.code,
         amountPaid: totalAmount,
         paymentMethod:
           isZeroCouponOrder
-            ? 'Free Coupon'
+            ? 'Free Coupon (100% Off)'
             : created.paymentMode === 'COD'
-              ? 'Cash on Delivery'
+              ? 'Cash on Delivery (COD)'
               : created.paymentRef?.startsWith('pay_')
-                ? 'Razorpay Live'
+                ? (shopRzpKey?.startsWith('rzp_test_') ? 'Razorpay (Test)' : 'Razorpay')
                 : 'UPI / QR',
-        paymentRef: created.paymentRef || created.id,
+        paymentRef: created.paymentRef || (created.paymentMode === 'COD' ? 'Cash on Delivery' : created.id),
         paymentStatus: finalPayStatus,
         approvalPendingFrom:
           finalPayStatus === 'checking' ? 'shop_owner' : 'none',
@@ -927,7 +970,16 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
                   {tr(language, 'আপনার কাছে কি কোনো কুপন কোড আছে?', 'Have you any coupon code?', 'क्या आपके पास कोई कूपन कोड है?')}
                 </span>
               </div>
-              {activeValidCoupon ? (
+              {!isShopCouponsEnabled ? (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 italic">
+                  {tr(
+                    language,
+                    'এই দোকানে বর্তমানে কুপন কোড ব্যবহার বন্ধ রয়েছে।',
+                    'Coupon codes are currently paused for this shop.',
+                    'इस दुकान पर कूपन कोड वर्तमान में बंद हैं।'
+                  )}
+                </p>
+              ) : activeValidCoupon ? (
                 <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200">
                   <span className="font-mono font-bold">
                     {activeValidCoupon.code} · ₹{subtotal} → ₹{Math.max(0, subtotal - discountAmount)} (−₹{discountAmount})
@@ -965,7 +1017,7 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
                   </button>
                 </div>
               )}
-              {(couponError || activeCouponStatusError) && (
+              {isShopCouponsEnabled && (couponError || activeCouponStatusError) && (
                 <p className="text-[11px] text-red-600 dark:text-red-400">
                   {couponError || activeCouponStatusError}
                 </p>
@@ -1052,9 +1104,9 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
                   <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-2">
                     <button
                       type="button"
-                      onClick={handleGrabDeliveryGps}
+                      onClick={() => void handleGrabDeliveryGps()}
                       disabled={gpsLoading}
-                      className="w-full py-2 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg cursor-pointer"
+                      className="w-full py-2 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg cursor-pointer disabled:opacity-60"
                     >
                       <LocateFixed className="w-3.5 h-3.5 shrink-0" />
                       <span>
@@ -1062,12 +1114,17 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
                           ? t(language, 'gpsDetecting')
                           : tr(
                               language,
-                              'বর্তমান GPS লোকেশন ও PIN নিন',
-                              'Use Current GPS Location & PIN',
-                              'वर्तमान GPS लोकेशन व PIN लें'
+                              'বর্তমান GPS লোকেশন, ঠিকানা ও PIN নিন',
+                              'Auto-Fill Current GPS Address & PIN',
+                              'वर्तमान GPS पता व PIN ऑटो-फिल करें'
                             )}
                       </span>
                     </button>
+                    {gpsNotice && (
+                      <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                        {gpsNotice}
+                      </p>
+                    )}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <input
                         type="text"
@@ -1107,6 +1164,18 @@ export const SingleShopPage: React.FC<SingleShopPageProps> = ({
                       onChange={(e) => setDeliveryAddress(e.target.value)}
                       placeholder={t(language, 'addressLabel')}
                       className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg"
+                    />
+                    <MapLocationWidget
+                      language={language}
+                      lat={deliveryCoords.lat}
+                      lng={deliveryCoords.lng}
+                      address={deliveryAddress || `${deliveryArea}${deliveryPin ? `, PIN ${deliveryPin}` : ''}`}
+                      interactive={true}
+                      onChange={setDeliveryCoords}
+                      onLocationDetected={applyCheckoutDetectedLocation}
+                      heightClass="h-40"
+                      gpsButtonLabel={t(language, 'useCurrentLocation')}
+                      directionsLabel={t(language, 'getDirections')}
                     />
                   </div>
                 )}

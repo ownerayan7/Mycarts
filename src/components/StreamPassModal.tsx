@@ -46,6 +46,7 @@ import {
   Tv,
   Unlock,
   X,
+  Zap,
 } from 'lucide-react';
 
 interface StreamPassModalProps {
@@ -189,9 +190,14 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
     const preCoupon = (initialCouponCode || '').trim().toUpperCase();
     if (preCoupon) {
       setCouponInput(preCoupon);
-      const prePrice =
-        pass.priceMonthly ?? pass.price7Days ?? pass.priceYearly ?? pass.passPrice;
-      const evalPre = evaluateCouponForStreamPass(coupons, preCoupon, prePrice, language);
+      const maxTierPrice = Math.max(
+        pass.priceMonthly ?? 0,
+        pass.price7Days ?? 0,
+        pass.priceYearly ?? 0,
+        pass.passPrice ?? 0,
+        1
+      );
+      const evalPre = evaluateCouponForStreamPass(coupons, preCoupon, maxTierPrice, language);
       setAppliedCoupon(evalPre.ok ? evalPre.coupon : null);
     } else {
       setCouponInput('');
@@ -234,6 +240,7 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
   }, [
     pass?.id,
     pass?.passPrice,
+    initialCouponCode,
     subscription?.status,
     subscription?.passPaid,
     subscription?.expiresAt,
@@ -290,8 +297,10 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
     }
   }
 
+  const isCouponsEnabled = config.couponsEnabled !== false && config.streamCouponsEnabled !== false;
+
   // Dynamic coupon evaluation on chosen tier price
-  const couponEval = appliedCoupon
+  const couponEval = (appliedCoupon && isCouponsEnabled)
     ? evaluateCouponForStreamPass(coupons, appliedCoupon.code, basePrice, language)
     : null;
   const activeCoupon = couponEval && couponEval.ok ? couponEval.coupon : null;
@@ -300,6 +309,17 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
 
   const handleApplyCoupon = () => {
     setCouponError('');
+    if (!isCouponsEnabled) {
+      setCouponError(
+        tr(
+          language,
+          'বর্তমানে কুপন কোড সিস্টেম বন্ধ রয়েছে।',
+          'Coupon code system is currently disabled.',
+          'कूपन कोड सिस्टम वर्तमान में बंद है।'
+        )
+      );
+      return;
+    }
     const res = evaluateCouponForStreamPass(coupons, couponInput, basePrice, language);
     if (res.ok) {
       setAppliedCoupon(res.coupon);
@@ -310,23 +330,42 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
     }
   };
 
+  interface TierPayOverride {
+    tier: TierKey;
+    basePrice: number;
+    effectivePrice: number;
+    discountAmount: number;
+    durationDays: number;
+    tierTitle: string;
+    coupon: Coupon | null;
+  }
+
   const completePassPurchase = async (
     method: 'razorpay' | 'upi_qr' | 'free',
-    refStr: string
+    refStr: string,
+    tierOverride?: TierPayOverride
   ) => {
+    const useTier = tierOverride?.tier ?? selectedTier;
+    const useBase = tierOverride?.basePrice ?? basePrice;
+    const useEffective = tierOverride?.effectivePrice ?? effectivePrice;
+    const useDiscount = tierOverride?.discountAmount ?? discountAmount;
+    const useDays = tierOverride?.durationDays ?? durationDays;
+    const useTitle = tierOverride?.tierTitle ?? tierTitle;
+    const useCoupon = tierOverride !== undefined ? tierOverride.coupon : activeCoupon;
+
     setPaying(true);
     setPayError('');
     try {
       const planDur: StreamPassPlanDuration =
-        selectedTier === 'single'
-          ? durationDays === 7
+        useTier === 'single'
+          ? useDays === 7
             ? '7_days'
-            : durationDays === 30
+            : useDays === 30
             ? 'monthly'
-            : durationDays === 365
+            : useDays === 365
             ? 'yearly'
             : 'lifetime'
-          : selectedTier;
+          : useTier;
 
       const subStatus: 'active' | 'pending' =
         method === 'upi_qr' && config.requireStreamUtrApproval ? 'pending' : 'active';
@@ -334,26 +373,26 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
       const { secret: fetchedSecret } = await purchaseStreamPassFirestore({
         user,
         pass,
-        amountPaid: effectivePrice,
-        originalAmount: activeCoupon ? basePrice : undefined,
-        discountAmount: activeCoupon ? discountAmount : undefined,
-        couponCode: activeCoupon?.code,
+        amountPaid: useEffective,
+        originalAmount: useCoupon && useDiscount > 0 ? useBase : undefined,
+        discountAmount: useCoupon && useDiscount > 0 ? useDiscount : undefined,
+        couponCode: useCoupon && useDiscount > 0 ? useCoupon.code : undefined,
         paymentMethod: method,
         paymentRef: refStr,
         status: subStatus,
         planDuration: planDur,
-        durationDays,
+        durationDays: useDays,
         isAllAccess: pass.isAllAccess,
         packType: pass.packType,
       });
 
-      if (activeCoupon) {
-        await redeemCouponFirestore(activeCoupon.id).catch(() => {});
+      if (useCoupon && useDiscount > 0) {
+        await redeemCouponFirestore(useCoupon.id).catch(() => {});
       }
 
       const expiresAtIso =
-        durationDays > 0
-          ? new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString()
+        useDays > 0
+          ? new Date(Date.now() + useDays * 24 * 60 * 60 * 1000).toISOString()
           : undefined;
 
       void notifyPaymentEvent({
@@ -362,16 +401,16 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
         recipientEmail: user.email || auth.currentUser?.email || undefined,
         recipientName: user.name,
         category: 'stream_pass',
-        itemTitle: `${pass.title} (${tierTitle})`,
-        originalAmount: basePrice,
-        discountAmount: activeCoupon ? discountAmount : 0,
-        couponCode: activeCoupon?.code,
-        amountPaid: effectivePrice,
+        itemTitle: `${pass.title} (${useTitle})`,
+        originalAmount: useBase,
+        discountAmount: useCoupon && useDiscount > 0 ? useDiscount : 0,
+        couponCode: useCoupon && useDiscount > 0 ? useCoupon.code : undefined,
+        amountPaid: useEffective,
         paymentMethod: method === 'razorpay' ? 'Razorpay Live' : method === 'free' ? 'Free / Coupon' : 'UPI / QR',
         paymentRef: refStr,
         paymentStatus: subStatus === 'active' ? 'paid' : 'checking',
         approvalPendingFrom: subStatus === 'pending' ? 'app_owner' : 'none',
-        durationDays,
+        durationDays: useDays,
         planDuration: planDur,
         expiresAt: expiresAtIso,
         accessCode: subStatus === 'active' ? fetchedSecret?.accessCode : undefined,
@@ -380,7 +419,7 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
       setSecret(fetchedSecret);
       if (subStatus === 'active') {
         setJustPaidBanner(true);
-        if (effectivePrice === 0 && basePrice === 0) {
+        if (useEffective === 0 && useBase === 0) {
           setLocalUnlocked(true);
         }
       }
@@ -394,21 +433,34 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
     }
   };
 
-  const handleRazorpayPay = async () => {
+  const handleRazorpayPay = async (tierOverride?: TierPayOverride) => {
+    if (paying || rzpLoading) return;
+    const useTier = tierOverride?.tier ?? selectedTier;
+    const useEffective = tierOverride?.effectivePrice ?? effectivePrice;
+    const useDays = tierOverride?.durationDays ?? durationDays;
+    const useTitle = tierOverride?.tierTitle ?? tierTitle;
+    const useCoupon = tierOverride !== undefined ? tierOverride.coupon : activeCoupon;
+
+    if (useEffective <= 0) {
+      const refStr = useCoupon ? `COUPON:${useCoupon.code}` : 'FREE_PASS';
+      void completePassPurchase('free', refStr, tierOverride);
+      return;
+    }
+
     setPayError('');
     setRzpLoading(true);
     try {
       const serverOrder = await createServerRazorpayOrder({
         scope: 'app_owner',
         keyId: config.razorpayKeyId || DEFAULT_LIVE_RAZORPAY_KEY_ID,
-        amountRupees: effectivePrice,
+        amountRupees: useEffective,
       });
       await openRazorpayCheckout({
         keyId: serverOrder.keyId || config.razorpayKeyId || DEFAULT_LIVE_RAZORPAY_KEY_ID,
-        amountRupees: effectivePrice,
+        amountRupees: useEffective,
         orderId: serverOrder.orderId,
         scope: 'app_owner',
-        description: `${pass.title} (${tierTitle})`,
+        description: `${pass.title} (${useTitle})`,
         prefillName: user.name,
         prefillEmail: user.email || auth.currentUser?.email || undefined,
         prefillContact: user.mobile,
@@ -416,12 +468,12 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
           purpose: 'stream_pass',
           pass_id: pass.id,
           user_id: user.id,
-          tier: selectedTier,
-          duration_days: String(durationDays),
+          tier: useTier,
+          duration_days: String(useDays),
         },
         onSuccess: (response) => {
           setRzpLoading(false);
-          void completePassPurchase('razorpay', response.razorpay_payment_id);
+          void completePassPurchase('razorpay', response.razorpay_payment_id, tierOverride);
         },
         onDismiss: () => setRzpLoading(false),
         onFailure: (msg) => {
@@ -435,6 +487,32 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
         err?.message ||
           tr(language, 'Razorpay খোলা যায়নি।', 'Unable to open Razorpay.', 'Razorpay नहीं खुल सका।')
       );
+    }
+  };
+
+  const handleDirectTierPriceClick = (
+    e: React.MouseEvent,
+    tier: TierKey,
+    origPrice: number,
+    days: number,
+    title: string,
+    finalPrice: number,
+    discountAmt: number,
+    validCoupon: Coupon | null
+  ) => {
+    e.stopPropagation();
+    setSelectedTier(tier);
+    const override: TierPayOverride = {
+      tier,
+      basePrice: origPrice,
+      effectivePrice: finalPrice,
+      discountAmount: discountAmt,
+      durationDays: days,
+      tierTitle: title,
+      coupon: validCoupon,
+    };
+    if (finalPrice <= 0 || config.ownerPaymentGateway === 'razorpay' || config.ownerPaymentGateway === 'both') {
+      void handleRazorpayPay(override);
     }
   };
 
@@ -547,7 +625,7 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
+            aria-label={tr(language, 'বন্ধ করুন', 'Close', 'बंद करें')}
             className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white cursor-pointer shrink-0"
           >
             <X className="w-5 h-5" />
@@ -994,92 +1072,203 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
                     <span>{tr(language, 'আপনার সাবস্ক্রিপশন প্যাক বেছে নিন', 'Choose Your Subscription Pack', 'अपना सब्सक्रिप्शन पैक चुनें')}</span>
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    {pass.price7Days !== undefined && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedTier('7_days')}
-                        className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
-                          selectedTier === '7_days'
-                            ? 'bg-purple-950/80 border-purple-500 ring-2 ring-purple-500/50 shadow-lg'
-                            : 'bg-slate-900 border-slate-800 hover:border-slate-700 text-slate-300'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1 mb-1">
-                          <span className="text-xs font-bold text-white">
-                            {tr(language, '৭ দিনের প্যাক', '7 Days Pack', '7 दिन का पैक')}
-                          </span>
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/30 text-purple-300 font-mono">
-                            {tr(language, '৭ দিন', '7 Days', '7 दिन')}
-                          </span>
+                    {pass.price7Days !== undefined && (() => {
+                      const tEval = appliedCoupon ? evaluateCouponForStreamPass(coupons, appliedCoupon.code, pass.price7Days, language) : null;
+                      const tFinal = tEval && tEval.ok ? tEval.finalAmount : pass.price7Days;
+                      const tDiscount = tEval && tEval.ok ? tEval.discountAmount : 0;
+                      const tCoupon = tEval && tEval.ok ? tEval.coupon : null;
+                      const tTitle = tr(language, '৭ দিনের প্যাক (7 Days Pack)', '7 Days Pack', '7 दिन का पैक');
+                      const canInstantPay = tFinal === 0 || config.ownerPaymentGateway === 'razorpay' || config.ownerPaymentGateway === 'both';
+                      return (
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => setSelectedTier('7_days')}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedTier('7_days');
+                            }
+                          }}
+                          className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+                            selectedTier === '7_days'
+                              ? 'bg-purple-950/80 border-purple-500 ring-2 ring-purple-500/50 shadow-lg'
+                              : 'bg-slate-900 border-slate-800 hover:border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 mb-1">
+                            <span className="text-xs font-bold text-white">
+                              {tr(language, '৭ দিনের প্যাক', '7 Days Pack', '7 दिन का पैक')}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/30 text-purple-300 font-mono">
+                              {tr(language, '৭ দিন', '7 Days', '7 दिन')}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={paying || rzpLoading}
+                            onClick={(e) =>
+                              handleDirectTierPriceClick(e, '7_days', pass.price7Days!, 7, tTitle, tFinal, tDiscount, tCoupon)
+                            }
+                            title={
+                              canInstantPay
+                                ? tr(language, 'টাকায় চাপ দিলেই সরাসরি Razorpay পেমেন্ট খুলবে', 'Tap price to pay directly via Razorpay', 'दाम पर टैप करें और सीधे भुगतान करें')
+                                : undefined
+                            }
+                            className={`mt-0.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-mono transition-all cursor-pointer disabled:opacity-60 ${
+                              canInstantPay
+                                ? 'bg-purple-600/30 hover:bg-purple-500 border border-purple-400/50 text-purple-200 hover:text-white active:scale-95'
+                                : ''
+                            }`}
+                          >
+                            {canInstantPay && <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                            {tFinal < pass.price7Days && (
+                              <span className="text-xs line-through opacity-65">₹{pass.price7Days}</span>
+                            )}
+                            <span className="text-base font-black">₹{tFinal}</span>
+                          </button>
+                          <p className="text-[10px] text-slate-400 mt-1">
+                            {canInstantPay
+                              ? tr(language, 'দামে চাপ দিয়ে সরাসরি পে করুন', 'Tap price for instant Razorpay', 'दाम पर दबाकर तुरंत पे करें')
+                              : tr(language, '৭ দিনের অ্যাক্সেস', 'Valid for 7 Days', '7 दिनों की वैधता')}
+                          </p>
                         </div>
-                        <div className="text-lg font-black font-mono text-purple-300">
-                          ₹{pass.price7Days}
-                        </div>
-                        <p className="text-[10px] text-slate-400 mt-0.5">
-                          {tr(language, '৭ দিনের অ্যাক্সেস', 'Valid for 7 Days', '7 दिनों की वैधता')}
-                        </p>
-                      </button>
-                    )}
+                      );
+                    })()}
 
-                    {pass.priceMonthly !== undefined && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedTier('monthly')}
-                        className={`relative p-3 rounded-xl border text-left cursor-pointer transition-all ${
-                          selectedTier === 'monthly'
-                            ? 'bg-purple-950/80 border-purple-500 ring-2 ring-purple-500/50 shadow-lg'
-                            : 'bg-slate-900 border-slate-800 hover:border-slate-700 text-slate-300'
-                        }`}
-                      >
-                        <span className="absolute -top-2 right-2 px-1.5 py-0.2 text-[9px] font-black uppercase rounded bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950">
-                          {tr(language, 'জনপ্রিয়', 'Popular', 'लोकप्रिय')}
-                        </span>
-                        <div className="flex items-center justify-between gap-1 mb-1">
-                          <span className="text-xs font-bold text-white">
-                            {tr(language, 'মাসিক প্যাক', 'Monthly Pack', 'मासिक पैक')}
+                    {pass.priceMonthly !== undefined && (() => {
+                      const tEval = appliedCoupon ? evaluateCouponForStreamPass(coupons, appliedCoupon.code, pass.priceMonthly, language) : null;
+                      const tFinal = tEval && tEval.ok ? tEval.finalAmount : pass.priceMonthly;
+                      const tDiscount = tEval && tEval.ok ? tEval.discountAmount : 0;
+                      const tCoupon = tEval && tEval.ok ? tEval.coupon : null;
+                      const tTitle = tr(language, 'মাসিক প্যাক (30 Days Pack)', 'Monthly Pack (30 Days)', 'मासिक पैक (30 दिन)');
+                      const canInstantPay = tFinal === 0 || config.ownerPaymentGateway === 'razorpay' || config.ownerPaymentGateway === 'both';
+                      return (
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => setSelectedTier('monthly')}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedTier('monthly');
+                            }
+                          }}
+                          className={`relative p-3 rounded-xl border text-left cursor-pointer transition-all ${
+                            selectedTier === 'monthly'
+                              ? 'bg-purple-950/80 border-purple-500 ring-2 ring-purple-500/50 shadow-lg'
+                              : 'bg-slate-900 border-slate-800 hover:border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          <span className="absolute -top-2 right-2 px-1.5 py-0.2 text-[9px] font-black uppercase rounded bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950">
+                            {tr(language, 'জনপ্রিয়', 'Popular', 'लोकप्रिय')}
                           </span>
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/30 text-purple-300 font-mono">
-                            {tr(language, '৩০ দিন', '30 Days', '30 दिन')}
-                          </span>
+                          <div className="flex items-center justify-between gap-1 mb-1">
+                            <span className="text-xs font-bold text-white">
+                              {tr(language, 'মাসিক প্যাক', 'Monthly Pack', 'मासिक पैक')}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/30 text-purple-300 font-mono">
+                              {tr(language, '৩০ দিন', '30 Days', '30 दिन')}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={paying || rzpLoading}
+                            onClick={(e) =>
+                              handleDirectTierPriceClick(e, 'monthly', pass.priceMonthly!, 30, tTitle, tFinal, tDiscount, tCoupon)
+                            }
+                            title={
+                              canInstantPay
+                                ? tr(language, 'টাকায় চাপ দিলেই সরাসরি Razorpay পেমেন্ট খুলবে', 'Tap price to pay directly via Razorpay', 'दाम पर टैप करें और सीधे भुगतान करें')
+                                : undefined
+                            }
+                            className={`mt-0.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-mono transition-all cursor-pointer disabled:opacity-60 ${
+                              canInstantPay
+                                ? 'bg-amber-500/20 hover:bg-amber-500 border border-amber-400/60 text-amber-200 hover:text-slate-950 active:scale-95'
+                                : ''
+                            }`}
+                          >
+                            {canInstantPay && <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                            {tFinal < pass.priceMonthly && (
+                              <span className="text-xs line-through opacity-65">₹{pass.priceMonthly}</span>
+                            )}
+                            <span className="text-base font-black">₹{tFinal}</span>
+                          </button>
+                          <p className="text-[10px] text-slate-400 mt-1">
+                            {canInstantPay
+                              ? tr(language, 'দামে চাপ দিয়ে সরাসরি পে করুন', 'Tap price for instant Razorpay', 'दाम पर दबाकर तुरंत पे करें')
+                              : tr(language, '৩০ দিনের অ্যাক্সেস', 'Valid for 30 Days', '30 दिनों की वैधता')}
+                          </p>
                         </div>
-                        <div className="text-lg font-black font-mono text-amber-300">
-                          ₹{pass.priceMonthly}
-                        </div>
-                        <p className="text-[10px] text-slate-400 mt-0.5">
-                          {tr(language, '৩০ দিনের অ্যাক্সেস', 'Valid for 30 Days', '30 दिनों की वैधता')}
-                        </p>
-                      </button>
-                    )}
+                      );
+                    })()}
 
-                    {pass.priceYearly !== undefined && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedTier('yearly')}
-                        className={`relative p-3 rounded-xl border text-left cursor-pointer transition-all ${
-                          selectedTier === 'yearly'
-                            ? 'bg-purple-950/80 border-purple-500 ring-2 ring-purple-500/50 shadow-lg'
-                            : 'bg-slate-900 border-slate-800 hover:border-slate-700 text-slate-300'
-                        }`}
-                      >
-                        <span className="absolute -top-2 right-2 px-1.5 py-0.2 text-[9px] font-black uppercase rounded bg-emerald-500 text-white">
-                          {tr(language, 'সেরা অফার', 'Best Value', 'सबसे बढ़िया')}
-                        </span>
-                        <div className="flex items-center justify-between gap-1 mb-1">
-                          <span className="text-xs font-bold text-white">
-                            {tr(language, 'বার্ষিক প্যাক', 'Yearly Pack', 'वार्षिक पैक')}
+                    {pass.priceYearly !== undefined && (() => {
+                      const tEval = appliedCoupon ? evaluateCouponForStreamPass(coupons, appliedCoupon.code, pass.priceYearly, language) : null;
+                      const tFinal = tEval && tEval.ok ? tEval.finalAmount : pass.priceYearly;
+                      const tDiscount = tEval && tEval.ok ? tEval.discountAmount : 0;
+                      const tCoupon = tEval && tEval.ok ? tEval.coupon : null;
+                      const tTitle = tr(language, 'বার্ষিক প্যাক (365 Days Pack)', 'Yearly Pack (365 Days)', 'वार्षिक पैक (365 दिन)');
+                      const canInstantPay = tFinal === 0 || config.ownerPaymentGateway === 'razorpay' || config.ownerPaymentGateway === 'both';
+                      return (
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => setSelectedTier('yearly')}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedTier('yearly');
+                            }
+                          }}
+                          className={`relative p-3 rounded-xl border text-left cursor-pointer transition-all ${
+                            selectedTier === 'yearly'
+                              ? 'bg-purple-950/80 border-purple-500 ring-2 ring-purple-500/50 shadow-lg'
+                              : 'bg-slate-900 border-slate-800 hover:border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          <span className="absolute -top-2 right-2 px-1.5 py-0.2 text-[9px] font-black uppercase rounded bg-emerald-500 text-white">
+                            {tr(language, 'সেরা অফার', 'Best Value', 'सबसे बढ़िया')}
                           </span>
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/30 text-purple-300 font-mono">
-                            {tr(language, '৩৬৫ দিন', '365 Days', '365 दिन')}
-                          </span>
+                          <div className="flex items-center justify-between gap-1 mb-1">
+                            <span className="text-xs font-bold text-white">
+                              {tr(language, 'বার্ষিক প্যাক', 'Yearly Pack', 'वार्षिक पैक')}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/30 text-purple-300 font-mono">
+                              {tr(language, '৩৬৫ দিন', '365 Days', '365 दिन')}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={paying || rzpLoading}
+                            onClick={(e) =>
+                              handleDirectTierPriceClick(e, 'yearly', pass.priceYearly!, 365, tTitle, tFinal, tDiscount, tCoupon)
+                            }
+                            title={
+                              canInstantPay
+                                ? tr(language, 'টাকায় চাপ দিলেই সরাসরি Razorpay পেমেন্ট খুলবে', 'Tap price to pay directly via Razorpay', 'दाम पर टैप करें और सीधे भुगतान करें')
+                                : undefined
+                            }
+                            className={`mt-0.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-mono transition-all cursor-pointer disabled:opacity-60 ${
+                              canInstantPay
+                                ? 'bg-emerald-500/20 hover:bg-emerald-500 border border-emerald-400/60 text-emerald-200 hover:text-slate-950 active:scale-95'
+                                : ''
+                            }`}
+                          >
+                            {canInstantPay && <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                            {tFinal < pass.priceYearly && (
+                              <span className="text-xs line-through opacity-65">₹{pass.priceYearly}</span>
+                            )}
+                            <span className="text-base font-black">₹{tFinal}</span>
+                          </button>
+                          <p className="text-[10px] text-slate-400 mt-1">
+                            {canInstantPay
+                              ? tr(language, 'দামে চাপ দিয়ে সরাসরি পে করুন', 'Tap price for instant Razorpay', 'दाम पर दबाकर तुरंत पे करें')
+                              : tr(language, '৩৬৫ দিনের অ্যাক্সেস', 'Valid for 365 Days', '365 दिनों की वैधता')}
+                          </p>
                         </div>
-                        <div className="text-lg font-black font-mono text-emerald-300">
-                          ₹{pass.priceYearly}
-                        </div>
-                        <p className="text-[10px] text-slate-400 mt-0.5">
-                          {tr(language, '৩৬৫ দিনের অ্যাক্সেস', 'Valid for 365 Days', '365 दिनों की वैधता')}
-                        </p>
-                      </button>
-                    )}
+                      );
+                    })()}
                   </div>
                 </div>
               )}
@@ -1118,58 +1307,73 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
                 </div>
 
                 {/* Coupon Code Box */}
-                <div className="pt-2 border-t border-slate-800 space-y-2">
-                  <p className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
-                    <TicketPercent className="w-3.5 h-3.5 text-purple-400 shrink-0" />
-                    <span>
+                {isCouponsEnabled ? (
+                  <div className="pt-2 border-t border-slate-800 space-y-2">
+                    <p className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                      <TicketPercent className="w-3.5 h-3.5 text-purple-400 shrink-0" />
+                      <span>
+                        {tr(
+                          language,
+                          'আপনার কাছে কি কোনো কুপন কোড আছে?',
+                          'Have you any coupon code?',
+                          'क्या आपके पास कोई कूपन कोड है?'
+                        )}
+                      </span>
+                    </p>
+                    {activeCoupon ? (
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-700 text-xs text-emerald-200">
+                        <span className="font-mono font-bold">
+                          {activeCoupon.code} · ₹{basePrice} → ₹{effectivePrice} (−₹{discountAmount})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAppliedCoupon(null);
+                            setCouponInput('');
+                            setCouponError('');
+                          }}
+                          className="p-0.5 hover:text-red-400 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={couponInput}
+                            onChange={(e) => {
+                              setCouponInput(e.target.value.toUpperCase());
+                              setCouponError('');
+                            }}
+                            placeholder={tr(language, 'কুপন কোড লিখুন', 'Enter coupon code', 'कूपन कोड लिखें')}
+                            className="min-w-0 flex-1 px-3 py-2 text-xs font-mono uppercase bg-slate-950 text-white border border-slate-700 rounded-lg"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleApplyCoupon}
+                            className="px-3.5 py-2 text-xs font-bold bg-purple-600 hover:bg-purple-500 text-white rounded-lg cursor-pointer shrink-0"
+                          >
+                            {tr(language, 'প্রয়োগ', 'Apply', 'लागू')}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                    {couponError && <p className="text-[11px] text-red-400">{couponError}</p>}
+                  </div>
+                ) : (
+                  <div className="pt-2 border-t border-slate-800">
+                    <p className="text-[11px] text-slate-400 italic">
                       {tr(
                         language,
-                        'আপনার কাছে কি কোনো কুপন কোড আছে?',
-                        'Have you any coupon code?',
-                        'क्या आपके पास कोई कूपन कोड है?'
+                        'স্ট্রিমিং প্যাক কুপন সিস্টেম বর্তমানে বন্ধ রয়েছে।',
+                        'Stream pass coupons are currently paused.',
+                        'स्ट्रीमिंग कूपन सिस्टम वर्तमान में बंद है।'
                       )}
-                    </span>
-                  </p>
-                  {activeCoupon ? (
-                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-700 text-xs text-emerald-200">
-                      <span className="font-mono font-bold">
-                        {activeCoupon.code} · ₹{basePrice} → ₹{effectivePrice} (−₹{discountAmount})
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAppliedCoupon(null);
-                          setCouponInput('');
-                          setCouponError('');
-                        }}
-                        className="p-0.5 hover:text-red-400 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={couponInput}
-                        onChange={(e) => {
-                          setCouponInput(e.target.value.toUpperCase());
-                          setCouponError('');
-                        }}
-                        placeholder={tr(language, 'কুপন কোড লিখুন', 'Enter coupon code', 'कूपन कोड लिखें')}
-                        className="min-w-0 flex-1 px-3 py-2 text-xs font-mono uppercase bg-slate-950 text-white border border-slate-700 rounded-lg"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleApplyCoupon}
-                        className="px-3.5 py-2 text-xs font-bold bg-purple-600 hover:bg-purple-500 text-white rounded-lg cursor-pointer shrink-0"
-                      >
-                        {tr(language, 'প্রয়োগ', 'Apply', 'लागू')}
-                      </button>
-                    </div>
-                  )}
-                  {couponError && <p className="text-[11px] text-red-400">{couponError}</p>}
-                </div>
+                    </p>
+                  </div>
+                )}
               </div>
 
               {payError && (
@@ -1178,23 +1382,35 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
                 </div>
               )}
 
-              {/* Free Unlock via 100% Coupon */}
-              {effectivePrice === 0 && activeCoupon ? (
+              {/* Free Unlock via ₹0 Pack or 100% Coupon */}
+              {effectivePrice === 0 && (activeCoupon || basePrice === 0) ? (
                 <button
                   type="button"
                   disabled={paying}
-                  onClick={() => completePassPurchase('free', `COUPON:${activeCoupon.code}`)}
+                  onClick={() =>
+                    completePassPurchase(
+                      'free',
+                      activeCoupon ? `COUPON:${activeCoupon.code}` : 'FREE_PASS'
+                    )
+                  }
                   className="w-full py-3.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Sparkles className="w-4 h-4" />
                   <span>
                     {paying
                       ? tr(language, 'পাস চালু হচ্ছে...', 'Activating...', 'सक्रिय हो रहा है...')
-                      : tr(
+                      : activeCoupon
+                      ? tr(
                           language,
                           `কুপন (${activeCoupon.code}) দিয়ে ₹0-এ পাস আনলক করুন`,
                           `Unlock Pass Free via Coupon (${activeCoupon.code})`,
                           `कूपन (${activeCoupon.code}) से ₹0 में अनलॉक करें`
+                        )
+                      : tr(
+                          language,
+                          '₹0-এ ফ্রি পাস আনলক করুন',
+                          'Activate ₹0 Pack Free',
+                          '₹0 पैक मुफ्त सक्रिय करें'
                         )}
                   </span>
                 </button>
@@ -1245,7 +1461,7 @@ export const StreamPassModal: React.FC<StreamPassModalProps> = ({
                       <button
                         type="button"
                         disabled={paying || rzpLoading}
-                        onClick={handleRazorpayPay}
+                        onClick={() => void handleRazorpayPay()}
                         className="w-full py-3 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <CreditCard className="w-4 h-4 shrink-0" />
